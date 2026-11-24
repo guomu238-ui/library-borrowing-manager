@@ -1,0 +1,16 @@
+# CMake 构建输出
+/build/
+/verify_build/build-*/
+
+# 早期环境与沙箱验证目录，仅在本地保留
+/verify_build/
+
+# Visual Studio / IDE 本地文件
+.vs/
+*.user
+*.suo
+*.sln.DotSettings
+
+# 系统/临时文件
+Thumbs.db
+.DS_Store
