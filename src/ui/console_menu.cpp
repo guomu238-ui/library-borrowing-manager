@@ -1,7 +1,9 @@
 #include "ui/console_menu.h"
 
+#include <ctime>
 #include <iostream>
 
+#include "util/date.h"
 #include "util/text.h"
 
 ConsoleMenu::ConsoleMenu(Library& library) : library_(library) {}
@@ -44,24 +46,30 @@ void ConsoleMenu::printMenu() const {
               << "3. 列出所有书籍（显示馆藏总册数）\n"
               << "4. 按书名关键词搜索\n"
               << "5. 按作者姓名关键词搜索\n"
-              << "6. 退出程序\n"
+              << "6. 添加读者\n"
+              << "7. 列出所有读者\n"
+              << "8. 按编号查询读者\n"
+              << "9. 借书\n"
+              << "10. 还书\n"
+              << "11. 查询指定读者的借阅记录\n"
+              << "12. 退出程序\n"
               << "提示：本轮数据仅保存在内存中，退出后本轮数据不保留。\n";
 }
 
 void ConsoleMenu::run() {
-    std::cout << "图书借阅管理程序 —— 第一阶段：书籍与馆藏副本\n";
+    std::cout << "图书借阅管理程序 —— 书籍、馆藏副本、读者与借还管理\n";
 
     while (true) {
         printMenu();
-        const auto input = readLine("\n请选择操作编号（1-6）: ");
+        const auto input = readLine("\n请选择操作编号（1-12）: ");
         if (!input.has_value()) {
             std::cout << "\n输入结束，程序退出。\n";
             return;
         }
 
         int choice = 0;
-        if (!parsePositiveInt(*input, choice) || choice < 1 || choice > 6) {
-            std::cout << "无效的选项，请输入 1 到 6 之间的数字。\n";
+        if (!parsePositiveInt(*input, choice) || choice < 1 || choice > 12) {
+            std::cout << "无效的选项，请输入 1 到 12 之间的数字。\n";
             continue;
         }
 
@@ -94,6 +102,39 @@ void ConsoleMenu::run() {
                 }
                 break;
             case 6:
+                if (!addReaderFlow()) {
+                    std::cout << "\n输入结束，程序退出。\n";
+                    return;
+                }
+                break;
+            case 7:
+                listReaders();
+                break;
+            case 8:
+                if (!findReaderFlow()) {
+                    std::cout << "\n输入结束，程序退出。\n";
+                    return;
+                }
+                break;
+            case 9:
+                if (!borrowFlow()) {
+                    std::cout << "\n输入结束，程序退出。\n";
+                    return;
+                }
+                break;
+            case 10:
+                if (!returnFlow()) {
+                    std::cout << "\n输入结束，程序退出。\n";
+                    return;
+                }
+                break;
+            case 11:
+                if (!readerLoansFlow()) {
+                    std::cout << "\n输入结束，程序退出。\n";
+                    return;
+                }
+                break;
+            case 12:
                 std::cout << "已退出程序，本轮数据不保留。\n";
                 return;
             default:
@@ -195,9 +236,11 @@ bool ConsoleMenu::searchFlow(bool byAuthor) {
         std::cout << "        馆藏编号: ";
         for (std::size_t i = 0; i < copies.size(); ++i) {
             if (i != 0) {
-                std::cout << ", ";
+                std::cout << "，";
             }
-            std::cout << copies[i].id;
+            std::cout << copies[i].id
+                      << (library_.isCopyOnLoan(copies[i].id) ? "（已借出）"
+                                                              : "（可借）");
         }
         std::cout << "\n";
     }
@@ -219,4 +262,225 @@ void ConsoleMenu::listBooks() const {
                   << book.author << "  ISBN: " << book.isbn << "  | 馆藏 "
                   << library_.copyCountOf(book.id) << " 册\n";
     }
+}
+
+bool ConsoleMenu::addReaderFlow() {
+    std::cout << "\n-- 添加读者 --\n";
+    const auto name = readLine("姓名: ");
+    if (!name.has_value()) {
+        return false;
+    }
+
+    int readerId = 0;
+    switch (library_.addReader(*name, &readerId)) {
+        case AddReaderStatus::Ok:
+            std::cout << "已添加读者，编号 " << readerId << "，姓名："
+                      << text::trim(*name) << "。\n";
+            break;
+        case AddReaderStatus::EmptyName:
+            std::cout << "姓名不能为空（或全为空白），未添加。\n";
+            break;
+    }
+    return true;
+}
+
+void ConsoleMenu::listReaders() const {
+    std::cout << "\n-- 读者列表 --\n";
+    const std::vector<Reader>& readers = library_.readers();
+    if (readers.empty()) {
+        std::cout << "暂无读者。\n";
+        return;
+    }
+
+    std::cout << "共 " << readers.size() << " 位读者：\n";
+    for (const Reader& reader : readers) {
+        std::cout << "  [" << reader.id << "] " << reader.name << "\n";
+    }
+}
+
+bool ConsoleMenu::findReaderFlow() {
+    std::cout << "\n-- 按编号查询读者 --\n";
+    const auto input = readLine("读者编号: ");
+    if (!input.has_value()) {
+        return false;
+    }
+
+    int readerId = 0;
+    if (!parsePositiveInt(*input, readerId)) {
+        std::cout << "请输入有效的数字编号。\n";
+        return true;
+    }
+
+    const Reader* reader = library_.findReader(readerId);
+    if (reader == nullptr) {
+        std::cout << "读者编号 " << readerId << " 不存在。\n";
+        return true;
+    }
+    std::cout << "读者编号 " << reader->id << "，姓名：" << reader->name
+              << "。\n";
+    return true;
+}
+
+date_util::Date ConsoleMenu::localToday() {
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#ifdef _WIN32
+    localtime_s(&local, &now);
+#else
+    localtime_r(&now, &local);
+#endif
+    return date_util::Date{local.tm_year + 1900, local.tm_mon + 1,
+                           local.tm_mday};
+}
+
+bool ConsoleMenu::borrowFlow() {
+    std::cout << "\n-- 借书 --\n";
+    const auto readerInput = readLine("读者编号: ");
+    if (!readerInput.has_value()) {
+        return false;
+    }
+    const auto copyInput = readLine("馆藏编号: ");
+    if (!copyInput.has_value()) {
+        return false;
+    }
+
+    int readerId = 0;
+    int copyId = 0;
+    if (!parsePositiveInt(*readerInput, readerId) ||
+        !parsePositiveInt(*copyInput, copyId)) {
+        std::cout << "请输入有效的数字编号，借书失败。\n";
+        return true;
+    }
+
+    int loanId = 0;
+    switch (library_.borrowBook(readerId, copyId, localToday(), &loanId)) {
+        case BorrowLoanStatus::Ok: {
+            const Loan* loan = library_.findLoan(loanId);
+            const BookCopy* copy = library_.findCopy(copyId);
+            const Book* book =
+                copy != nullptr ? library_.findBook(copy->bookId) : nullptr;
+            const Reader* reader = library_.findReader(readerId);
+            std::cout << "借阅成功：借阅编号 " << loanId;
+            if (book != nullptr) {
+                std::cout << "，书籍《" << book->title << "》";
+            }
+            if (reader != nullptr) {
+                std::cout << "，读者 " << reader->name;
+            }
+            std::cout << "，馆藏编号 " << copyId << "，借出日期 "
+                      << date_util::format(loan->borrowedOn) << "，应还日期 "
+                      << date_util::format(loan->dueOn) << "。\n";
+            break;
+        }
+        case BorrowLoanStatus::ReaderNotFound:
+            std::cout << "读者编号 " << readerId << " 不存在，借书失败。\n";
+            break;
+        case BorrowLoanStatus::CopyNotFound:
+            std::cout << "馆藏编号 " << copyId << " 不存在，借书失败。\n";
+            break;
+        case BorrowLoanStatus::AlreadyBorrowed:
+            std::cout << "馆藏编号 " << copyId << " 已借出且尚未归还，"
+                      << "借书失败。\n";
+            break;
+        case BorrowLoanStatus::DueDateOutOfRange:
+            std::cout << "应还日期超出有效范围（0001 到 9999 年），"
+                      << "借书失败。\n";
+            break;
+        case BorrowLoanStatus::BorrowedBeforePreviousReturn:
+            std::cout << "借出日期早于该册最近一次归还日期，借书失败。\n";
+            break;
+        case BorrowLoanStatus::InvalidDate:
+            std::cout << "借出日期不合法，借书失败。\n";
+            break;
+    }
+    return true;
+}
+
+bool ConsoleMenu::returnFlow() {
+    std::cout << "\n-- 还书 --\n";
+    const auto input = readLine("借阅编号: ");
+    if (!input.has_value()) {
+        return false;
+    }
+
+    int loanId = 0;
+    if (!parsePositiveInt(*input, loanId)) {
+        std::cout << "请输入有效的数字编号，还书失败。\n";
+        return true;
+    }
+
+    const date_util::Date today = localToday();
+    switch (library_.returnBook(loanId, today)) {
+        case ReturnLoanStatus::Ok:
+            std::cout << "归还成功：借阅编号 " << loanId << "，归还日期 "
+                      << date_util::format(today) << "。\n";
+            break;
+        case ReturnLoanStatus::LoanNotFound:
+            std::cout << "借阅编号 " << loanId << " 不存在，还书失败。\n";
+            break;
+        case ReturnLoanStatus::AlreadyReturned: {
+            const Loan* loan = library_.findLoan(loanId);
+            std::cout << "该借阅记录已于 "
+                      << date_util::format(loan->returnedOn.value())
+                      << " 归还，还书失败。\n";
+            break;
+        }
+        case ReturnLoanStatus::ReturnBeforeBorrow:
+            std::cout << "归还日期不能早于借出日期，还书失败。\n";
+            break;
+        case ReturnLoanStatus::InvalidDate:
+            std::cout << "归还日期不合法，还书失败。\n";
+            break;
+    }
+    return true;
+}
+
+bool ConsoleMenu::readerLoansFlow() {
+    std::cout << "\n-- 查询读者借阅记录 --\n";
+    const auto input = readLine("读者编号: ");
+    if (!input.has_value()) {
+        return false;
+    }
+
+    int readerId = 0;
+    if (!parsePositiveInt(*input, readerId)) {
+        std::cout << "请输入有效的数字编号。\n";
+        return true;
+    }
+
+    const Reader* reader = library_.findReader(readerId);
+    if (reader == nullptr) {
+        std::cout << "读者编号 " << readerId << " 不存在。\n";
+        return true;
+    }
+
+    const std::vector<Loan> loans = library_.loansOfReader(readerId);
+    if (loans.empty()) {
+        std::cout << "暂无借阅记录。\n";
+        return true;
+    }
+
+    std::cout << "读者编号 " << reader->id << "，姓名：" << reader->name
+              << "，当前未归还 "
+              << library_.unreturnedCountOfReader(readerId) << " 册。\n";
+    std::cout << "历史借阅记录：\n";
+    for (const Loan& loan : loans) {
+        const BookCopy* copy = library_.findCopy(loan.copyId);
+        const Book* book =
+            copy != nullptr ? library_.findBook(copy->bookId) : nullptr;
+        std::cout << "  [" << loan.id << "] ";
+        if (book != nullptr) {
+            std::cout << "《" << book->title << "》 ";
+        }
+        std::cout << "馆藏编号 " << loan.copyId << "，借出日期 "
+                  << date_util::format(loan.borrowedOn) << "，应还日期 "
+                  << date_util::format(loan.dueOn) << "，归还日期：";
+        if (loan.returnedOn.has_value()) {
+            std::cout << date_util::format(loan.returnedOn.value());
+        } else {
+            std::cout << "未归还";
+        }
+        std::cout << "\n";
+    }
+    return true;
 }
