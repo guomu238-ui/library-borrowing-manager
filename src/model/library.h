@@ -39,8 +39,17 @@ enum class AddBookStatus {
 enum class AddCopyStatus {
     Ok,
     BookNotFound,
+    // 传入的入库日期本身不合法（年月日超出公历范围）。
+    InvalidDate,
     // 馆藏编号已用尽。
     CopyIdExhausted,
+};
+
+enum class UpdateCopyInfoStatus {
+    Ok,
+    NotFound,
+    // 传入的入库日期本身不合法（年月日超出公历范围）。
+    InvalidDate,
 };
 
 enum class AddReaderStatus {
@@ -221,7 +230,27 @@ public:
                           int* outBookId = nullptr);
 
     // 为已有书籍增加一册馆藏；成功时通过 outCopyId 返回生成的馆藏编号。
+    // 本重载创建的副本入库日期与存放位置均为未知（旧测试与兼容调用使用），
+    // 界面新增馆藏走带元数据的重载，不会暗中用当天日期填充。
     AddCopyStatus addCopy(int bookId, int* outCopyId = nullptr);
+
+    // 增加一册馆藏并登记入库日期（空表示未知）与存放位置。
+    // 位置去首尾空白（普通空格与 U+3000）；日期非法时返回 InvalidDate，
+    // 不新增副本、不消耗馆藏编号。日期先后与当前日期不受限制。
+    AddCopyStatus addCopy(int bookId,
+                          const std::optional<date_util::Date>& receivedOn,
+                          const std::string& location,
+                          int* outCopyId = nullptr);
+
+    // 修改单册馆藏的入库日期与存放位置（两者可同时传入，也可只改一个，
+    // 未传入的新值由调用方以原值表示）。日期非法返回 InvalidDate；
+    // 副本不存在返回 NotFound。无变化时不修改内存，changed 置假。
+    // 不改变馆藏编号、所属书籍、借阅记录与借还状态，已借出副本也可修改。
+    UpdateCopyInfoStatus updateCopyInfo(
+        int copyId,
+        const std::optional<date_util::Date>& receivedOn,
+        const std::string& location,
+        bool* changed = nullptr);
 
     // 添加读者；成功后通过 outReaderId 返回生成的读者编号。
     // 姓名去空白后为空会被拒绝，且不消耗编号。

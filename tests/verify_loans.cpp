@@ -891,6 +891,73 @@ void checkBorrowBrowsing() {
           "借书浏览：浏览与搜索不改变借阅记录");
 }
 
+void checkCopyMetadata() {
+    Library library;
+    int bookId = 0;
+    check(library.addBook("馆藏书", "作者", "M-1", &bookId) == AddBookStatus::Ok,
+          "馆藏元数据：准备书籍");
+
+    int rejectedCopy = 0;
+    check(library.addCopy(bookId, makeDate(2023, 2, 29), "位置", &rejectedCopy) ==
+              AddCopyStatus::InvalidDate,
+          "馆藏元数据：非法日期被拒绝");
+    check(library.copies().empty(),
+          "馆藏元数据：非法日期不产生馆藏记录也不消耗编号");
+
+    int copyId = 0;
+    check(library.addCopy(bookId, makeDate(2024, 2, 29), "  三楼 A 架  ",
+                          &copyId) == AddCopyStatus::Ok,
+          "馆藏元数据：闰日日期与带空白的位置可登记");
+    const BookCopy* copy = library.findCopy(copyId);
+    check(copy != nullptr && copy->receivedOn.has_value() &&
+              date_util::compare(copy->receivedOn.value(),
+                                 makeDate(2024, 2, 29)) == 0 &&
+              copy->location == "三楼 A 架",
+          "馆藏元数据：日期保留、位置裁剪首尾空白");
+
+    check(library.updateCopyInfo(copyId, makeDate(2023, 2, 29), "X") ==
+              UpdateCopyInfoStatus::InvalidDate,
+          "馆藏元数据：修改为非法日期被拒绝");
+    copy = library.findCopy(copyId);
+    check(copy != nullptr && copy->location == "三楼 A 架",
+          "馆藏元数据：非法日期不产生部分更新");
+    check(library.updateCopyInfo(999, std::nullopt, "") ==
+              UpdateCopyInfoStatus::NotFound,
+          "馆藏元数据：修改不存在的馆藏返回 NotFound");
+
+    bool changed = false;
+    check(library.updateCopyInfo(copyId, std::nullopt, "", &changed) ==
+              UpdateCopyInfoStatus::Ok &&
+              changed,
+          "馆藏元数据：可清空日期与位置");
+    copy = library.findCopy(copyId);
+    check(copy != nullptr && !copy->receivedOn.has_value() &&
+              copy->location.empty(),
+          "馆藏元数据：清空后为未登记状态");
+    changed = true;
+    check(library.updateCopyInfo(copyId, std::nullopt, "", &changed) ==
+              UpdateCopyInfoStatus::Ok &&
+              !changed,
+          "馆藏元数据：无变化时 changed 为 false");
+
+    int readerId = 0;
+    int loanId = 0;
+    library.addReader("借阅者", &readerId);
+    check(library.borrowBook(readerId, copyId, makeDate(2026, 3, 1), &loanId) ==
+              BorrowLoanStatus::Ok,
+          "馆藏元数据：准备已借出馆藏");
+    check(library.updateCopyInfo(copyId, makeDate(2024, 1, 2), "二楼 B 架") ==
+              UpdateCopyInfoStatus::Ok,
+          "馆藏元数据：已借出馆藏可修改元数据");
+    copy = library.findCopy(copyId);
+    check(copy != nullptr && copy->bookId == bookId &&
+              copy->receivedOn.has_value() && copy->location == "二楼 B 架",
+          "馆藏元数据：修改不改变所属书籍且更新元数据");
+    check(library.loans().size() == 1 && library.findLoan(loanId) != nullptr &&
+              !library.findLoan(loanId)->returnedOn.has_value(),
+          "馆藏元数据：修改已借出馆藏不改变借阅记录与借还状态");
+}
+
 }  // namespace
 
 int main() {
@@ -902,6 +969,7 @@ int main() {
     checkAvailability();
     checkCatalogSummary();
     checkBorrowBrowsing();
+    checkCopyMetadata();
 
     std::cout << "CHECKS: " << g_checks << "，FAILURES: " << g_failures
               << "\n";

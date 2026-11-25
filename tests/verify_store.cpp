@@ -180,9 +180,10 @@ void testRoundTrip(const fs::path& root) {
     check(original.addBook("中文 书名", "作者 名", "ISBN-2", 2, &bookB) ==
               AddBookStatus::Ok,
           "准备书籍 B");
-    check(original.addCopy(bookA, &copyA) == AddCopyStatus::Ok &&
+    check(original.addCopy(bookA, date(2024, 2, 29), " 三楼 A 架 ", &copyA) ==
+                  AddCopyStatus::Ok &&
               original.addCopy(bookB, &copyB) == AddCopyStatus::Ok,
-          "准备馆藏");
+          "准备馆藏（含闰日日期与带空白的位置）");
     check(original.addReader("王 五　赵", &readerA) == AddReaderStatus::Ok &&
               original.addReader("　李四 　", &readerB) == AddReaderStatus::Ok,
           "准备读者");
@@ -198,7 +199,7 @@ void testRoundTrip(const fs::path& root) {
           "保存中文/引号/反斜杠数据：" + error);
 
     const std::string saved = readFileBytes(file);
-    check(saved.rfind("library-data 2\ncategories 6\n", 0) == 0,
+    check(saved.rfind("library-data 3\ncategories 6\n", 0) == 0,
           "保存文件以新格式标识与分类段开头");
     check(saved.find("\nbooks 2\n") != std::string::npos,
           "新格式保存书籍数量");
@@ -206,6 +207,10 @@ void testRoundTrip(const fs::path& root) {
           "保存文件对引号与反斜杠做转义");
     check(saved.find("\n1 3 \"") != std::string::npos,
           "书籍记录保存分类编号");
+    check(saved.find("\n1 1 2024-02-29 \"三楼 A 架\"\n") != std::string::npos,
+          "v3 馆藏行保存入库日期与裁剪后的存放位置");
+    check(saved.find("\n2 2 - \"\"\n") != std::string::npos,
+          "未登记日期与空位置按 v3 格式写出");
 
     Library loaded;
     const storage::LoadOutcome outcome = storage::load_library(file, loaded);
@@ -234,7 +239,16 @@ void testRoundTrip(const fs::path& root) {
                       sameDate(loaded.loans()[0].returnedOn.value(),
                                date(2026, 1, 10));
     }
-    check(fieldsMatch, "加载后所有字段（含分类）与保存前完全一致");
+    if (fieldsMatch) {
+        const BookCopy* first = loaded.findCopy(copyA);
+        const BookCopy* second = loaded.findCopy(copyB);
+        fieldsMatch = first != nullptr && first->receivedOn.has_value() &&
+                      sameDate(first->receivedOn.value(), date(2024, 2, 29)) &&
+                      first->location == "三楼 A 架" &&
+                      second != nullptr && !second->receivedOn.has_value() &&
+                      second->location.empty();
+    }
+    check(fieldsMatch, "加载后所有字段（含分类与馆藏元数据）与保存前完全一致");
 
     int newBookId = 0;
     check(loaded.addBook("新书", "新作者", "ISBN-NEW", &newBookId) ==
@@ -293,15 +307,17 @@ void testLegacyV1Migration(const fs::path& root) {
               AddBookStatus::Ok,
           "v1 数据上可新增分类书籍");
     check(storage::save_library(file, loaded, error),
-          "保存 v1 数据成功升级为 v2：" + error);
+          "保存 v1 数据成功升级为 v3：" + error);
     const std::string upgraded = readFileBytes(file);
-    check(upgraded.rfind("library-data 2\ncategories 6\n", 0) == 0 &&
+    check(upgraded.rfind("library-data 3\ncategories 6\n", 0) == 0 &&
               upgraded.find("\nbooks 3\n") != std::string::npos,
-          "保存结果使用 v2 格式且分类不重复");
+          "保存结果使用 v3 格式且分类不重复");
+    check(upgraded.find("\n1 1 - \"\"\n") != std::string::npos,
+          "v1 升级后馆藏默认未登记日期与空位置");
 
     Library reloaded;
     const storage::LoadOutcome again = storage::load_library(file, reloaded);
-    check(again.ok, "升级后的 v2 文件可重新加载：" + again.error);
+    check(again.ok, "升级后的 v3 文件可重新加载：" + again.error);
     check(reloaded.categories().size() == 6 &&
               reloaded.books().size() == 3 &&
               reloaded.books()[2].categoryId == 2,
@@ -548,6 +564,37 @@ void testCorruptFiles(const fs::path& root) {
               "books 1\n1 1 T \"A\" \"I1\"\n"
               "copies 0\nreaders 0\nloans 0\nend\n"),
         "未加引号的文本字段", "格式");
+
+    const std::string v3Head =
+        "library-data 3\n"
+        "categories 6\n1 \"未分类\"\n2 \"文学\"\n3 \"计算机\"\n4 \"历史\"\n"
+        "5 \"科学\"\n6 \"艺术\"\n"
+        "books 1\n1 1 \"T\" \"A\" \"I1\"\n"
+        "copies 1\n";
+    const std::string v3Tail = "readers 0\nloans 0\nend\n";
+    loadFailsWithoutChanges(
+        write("v3-bad-date.txt", v3Head + "1 1 2024-02-30 \"S\"\n" + v3Tail),
+        "v3 入库日期非法", "入库日期不合法");
+    loadFailsWithoutChanges(
+        write("v3-bad-date-format.txt", v3Head + "1 1 2024-1-2 \"S\"\n" + v3Tail),
+        "v3 入库日期格式错误", "入库日期不合法");
+    loadFailsWithoutChanges(
+        write("v3-missing-date.txt", v3Head + "1 1\n" + v3Tail),
+        "v3 缺少入库日期字段", "缺少入库日期");
+    loadFailsWithoutChanges(
+        write("v3-unquoted-location.txt", v3Head + "1 1 - S\n" + v3Tail),
+        "v3 存放位置未加引号", "存放位置格式错误");
+    loadFailsWithoutChanges(
+        write("v3-extra-field.txt", v3Head + "1 1 - \"S\" extra\n" + v3Tail),
+        "v3 馆藏记录多余字段", "多余");
+    loadFailsWithoutChanges(
+        write("v3-truncated.txt", (v3Head + "1 1 2024-01-02 \"S\"\n").substr(0, 120)),
+        "v3 截断文件", "");
+    loadFailsWithoutChanges(
+        write("v3-version.txt",
+              "library-data 4\ncategories 1\n1 \"未分类\"\n"
+              "books 0\ncopies 0\nreaders 0\nloans 0\nend\n"),
+        "不支持的新版本", "版本");
 
     // UTF-8 BOM 是常见编辑器行为，应能正常加载。
     const fs::path bomFile =
@@ -953,6 +1000,44 @@ void testOverviewAndReservedName(const fs::path& root) {
           "总览：系统内部归属名称保持兼容");
 }
 
+void testV2Upgrade(const fs::path& root) {
+    const fs::path dir = root / "v2-upgrade";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path file = dir / "library.txt";
+    const std::string legacyV2 = minimalValidV2();
+    writeFileBytes(file, legacyV2);
+
+    Library loaded;
+    const storage::LoadOutcome outcome = storage::load_library(file, loaded);
+    check(outcome.ok, "v2 文件可加载：" + outcome.error);
+    if (!outcome.ok) {
+        return;
+    }
+    check(readFileBytes(file) == legacyV2,
+          "v2 只读加载不修改文件字节");
+    check(loaded.copies().size() == 1 &&
+              !loaded.copies()[0].receivedOn.has_value() &&
+              loaded.copies()[0].location.empty(),
+          "v2 馆藏的入库日期与存放位置保持未登记");
+
+    int readerId = 0;
+    std::string error;
+    check(loaded.addReader("升级读者", &readerId) == AddReaderStatus::Ok,
+          "v2 数据上可新增读者");
+    check(storage::save_library(file, loaded, error), "v2 保存升级为 v3：" + error);
+    const std::string upgraded = readFileBytes(file);
+    check(upgraded.rfind("library-data 3\n", 0) == 0 &&
+              upgraded.find("\n1 1 - \"\"\n") != std::string::npos,
+          "v2 升级后为 v3 且馆藏元数据未知");
+    Library reloaded;
+    const storage::LoadOutcome again = storage::load_library(file, reloaded);
+    check(again.ok && reloaded.readers().size() == 2 &&
+              reloaded.findReader(2) != nullptr &&
+              reloaded.findReader(2)->name == "升级读者",
+          "升级后的 v3 文件可重新加载：" + again.error);
+}
+
 }  // namespace
 
 int main() {
@@ -960,6 +1045,7 @@ int main() {
     testPathHelpers(root);
     testRoundTrip(root);
     testLegacyV1Migration(root);
+    testV2Upgrade(root);
     testEmptyAndNonContiguous(root);
     testOverduePersistence(root);
     testSaveFailure(root);

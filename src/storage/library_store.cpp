@@ -23,9 +23,10 @@ namespace storage {
 namespace {
 
 constexpr const char* kFormatId = "library-data";
-// 写入时总是使用新格式；读取时兼容旧版 library-data 1。
-constexpr int kFormatVersion = 2;
-constexpr int kLegacyFormatVersion = 1;
+// 写入时总是使用新格式；读取时兼容旧版 library-data 1、2。
+constexpr int kFormatVersion = 3;
+constexpr int kLegacyV1FormatVersion = 1;
+constexpr int kLegacyV2FormatVersion = 2;
 constexpr const char* kEndMarker = "end";
 constexpr std::size_t kMaxRecordsPerSection = 1000000;
 
@@ -219,7 +220,8 @@ bool parse_books_section(const std::vector<std::string>& lines,
 
 bool parse_copies_section(const std::vector<std::string>& lines,
                           std::size_t& index, std::size_t count,
-                          LibrarySnapshot& snapshot, std::string& error) {
+                          bool hasMetadata, LibrarySnapshot& snapshot,
+                          std::string& error) {
     for (std::size_t i = 0; i < count; ++i) {
         if (index >= lines.size()) {
             error = "数据文件不完整：馆藏段在记录结束前被截断。";
@@ -229,8 +231,33 @@ bool parse_copies_section(const std::vector<std::string>& lines,
         BookCopy copy;
         if (!parse_record_id(iss, copy.id) || !(iss >> copy.bookId) ||
             copy.bookId <= 0) {
-            error = line_label(index) + "馆藏记录格式错误（应为：馆藏编号 书籍编号）。";
+            error = line_label(index) +
+                    (hasMetadata
+                         ? "馆藏记录格式错误（应为：馆藏编号 书籍编号 "
+                           "入库日期或- \"存放位置\"）。"
+                         : "馆藏记录格式错误（应为：馆藏编号 书籍编号）。");
             return false;
+        }
+        if (hasMetadata) {
+            std::string dateToken;
+            if (!(iss >> dateToken)) {
+                error = line_label(index) + "馆藏记录缺少入库日期字段。";
+                return false;
+            }
+            if (dateToken != "-") {
+                date_util::Date receivedOn;
+                if (!date_util::tryParse(dateToken, receivedOn)) {
+                    error = line_label(index) + "馆藏记录入库日期不合法：" +
+                            dateToken;
+                    return false;
+                }
+                copy.receivedOn = receivedOn;
+            }
+            if (!parse_record_text(iss, copy.location)) {
+                error = line_label(index) +
+                        "馆藏记录存放位置格式错误（应为加双引号的文本）。";
+                return false;
+            }
         }
         std::string extra;
         if (iss >> extra) {
@@ -333,7 +360,7 @@ bool parse_library_text(const std::string& content, LibrarySnapshot& snapshot,
     int version = 0;
     if (!(headerStream >> formatId >> version) || formatId != kFormatId) {
         error = line_label(index) +
-                "缺少格式标识，应为「library-data 2」（可能不是本程序的 "
+                "缺少格式标识，应为「library-data 3」（可能不是本程序的 "
                 "UTF-8 数据文件）。";
         return false;
     }
@@ -342,15 +369,17 @@ bool parse_library_text(const std::string& content, LibrarySnapshot& snapshot,
         error = line_label(index) + "格式标识行存在多余内容。";
         return false;
     }
-    if (version != kFormatVersion && version != kLegacyFormatVersion) {
+    if (version != kFormatVersion && version != kLegacyV2FormatVersion &&
+        version != kLegacyV1FormatVersion) {
         error = line_label(index) +
-                "不支持的数据格式版本（当前支持 library-data 2，可读取 "
-                "library-data 1）：" +
+                "不支持的数据格式版本（当前支持 library-data 3，可读取 "
+                "library-data 1、2）：" +
                 lines[index];
         return false;
     }
-    const bool hasCategories = version == kFormatVersion;
-    snapshot.legacyV1 = version == kLegacyFormatVersion;
+    const bool hasCategories = version >= kLegacyV2FormatVersion;
+    const bool hasCopyMetadata = version >= kFormatVersion;
+    snapshot.legacyV1 = version == kLegacyV1FormatVersion;
     ++index;
 
     std::size_t count = 0;
@@ -366,7 +395,8 @@ bool parse_library_text(const std::string& content, LibrarySnapshot& snapshot,
         return false;
     }
     if (!read_section_header(lines, index, "copies", count, error) ||
-        !parse_copies_section(lines, index, count, snapshot, error)) {
+        !parse_copies_section(lines, index, count, hasCopyMetadata, snapshot,
+                              error)) {
         return false;
     }
     if (!read_section_header(lines, index, "readers", count, error) ||
@@ -416,7 +446,11 @@ std::string build_content(const Library& library) {
 
     out << "copies " << library.copies().size() << '\n';
     for (const BookCopy& copy : library.copies()) {
-        out << copy.id << ' ' << copy.bookId << '\n';
+        out << copy.id << ' ' << copy.bookId << ' '
+            << (copy.receivedOn.has_value()
+                    ? date_util::format(*copy.receivedOn)
+                    : std::string("-"))
+            << ' ' << std::quoted(copy.location) << '\n';
     }
 
     out << "readers " << library.readers().size() << '\n';

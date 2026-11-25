@@ -51,6 +51,11 @@ private:
     bool deleteCategoryFlow();
     bool changeBookCategoryFlow();
 
+    // 馆藏信息管理子菜单及各操作；返回 false 同样表示 EOF。
+    bool copyInfoMenuFlow();
+    bool queryCopyFlow();
+    bool updateCopyInfoFlow();
+
     void listBooks() const;
     void listCategories() const;
     void listReaders() const;

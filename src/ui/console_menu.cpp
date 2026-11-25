@@ -78,6 +78,47 @@ std::string scopeNameOf(const Library& library, int scopeCategoryId) {
     return label.empty() ? "未知分类" : label;
 }
 
+// 单册馆藏的入库日期与存放位置：未知时明确写“未登记”，不使用虚构值。
+// 菜单 4/5 的馆藏明细、借书详情、快捷借书与馆藏信息查询共用。
+std::string copyMetadataText(const BookCopy& copy) {
+    std::ostringstream text;
+    if (copy.receivedOn.has_value()) {
+        text << "入库日期：" << date_util::format(*copy.receivedOn);
+    } else {
+        text << "入库日期未登记";
+    }
+    text << "，存放位置：";
+    if (copy.location.empty()) {
+        text << "未登记";
+    } else {
+        text << copy.location;
+    }
+    return text.str();
+}
+
+// 单册馆藏的展示行：编号、可借状态、入库日期与存放位置。
+std::string copyDisplayLine(const Library& library, const BookCopy& copy) {
+    return "馆藏编号 " + std::to_string(copy.id) + "（" +
+           (library.isCopyOnLoan(copy.id) ? "已借出" : "可借") + "），" +
+           copyMetadataText(copy);
+}
+
+// 馆藏信息查询的完整展示：编号、所属书籍、分类（沿用显示规则）、
+// 入库日期、存放位置与借还状态。
+void printCopyDetail(const Library& library, const BookCopy& copy) {
+    const Book* book = library.findBook(copy.bookId);
+    std::cout << "馆藏编号 " << copy.id;
+    if (book != nullptr) {
+        std::cout << "，所属书籍《" << book->title << "》";
+        const std::string label = categoryLabelOf(library, book->categoryId);
+        if (!label.empty()) {
+            std::cout << "，分类：" << label;
+        }
+    }
+    std::cout << "，" << copyMetadataText(copy) << "，状态："
+              << (library.isCopyOnLoan(copy.id) ? "已借出" : "可借") << "。\n";
+}
+
 }  // namespace
 
 ConsoleMenu::ConsoleMenu(Library& library, std::filesystem::path dataFile)
@@ -129,7 +170,8 @@ void ConsoleMenu::printMenu() const {
               << "11. 查询指定读者的借阅记录\n"
               << "12. 退出程序\n"
               << "13. 分类管理\n"
-              << "提示：添加书籍、增加馆藏、添加读者、借书、还书或分类管理\n"
+              << "14. 馆藏信息管理\n"
+              << "提示：添加书籍、增加馆藏、添加读者、借书、还书、分类管理或馆藏信息管理\n"
               << "      修改成功后，数据会自动保存到数据文件，重启程序后仍然有效。\n";
 }
 
@@ -138,15 +180,15 @@ void ConsoleMenu::run() {
 
     while (true) {
         printMenu();
-        const auto input = readLine("\n请选择操作编号（1-13）: ");
+        const auto input = readLine("\n请选择操作编号（1-14）: ");
         if (!input.has_value()) {
             std::cout << "\n输入结束，程序退出。\n";
             return;
         }
 
         int choice = 0;
-        if (!parsePositiveInt(*input, choice) || choice < 1 || choice > 13) {
-            std::cout << "无效的选项，请输入 1 到 13 之间的数字。\n";
+        if (!parsePositiveInt(*input, choice) || choice < 1 || choice > 14) {
+            std::cout << "无效的选项，请输入 1 到 14 之间的数字。\n";
             continue;
         }
 
@@ -213,6 +255,12 @@ void ConsoleMenu::run() {
                 break;
             case 13:
                 if (!categoryMenuFlow()) {
+                    std::cout << "\n输入结束，程序退出。\n";
+                    return;
+                }
+                break;
+            case 14:
+                if (!copyInfoMenuFlow()) {
                     std::cout << "\n输入结束，程序退出。\n";
                     return;
                 }
@@ -308,30 +356,94 @@ bool ConsoleMenu::addBookFlow() {
 
 bool ConsoleMenu::addCopyFlow() {
     std::cout << "\n-- 增加馆藏 --\n";
-    const auto input = readLine("所属书籍编号: ");
-    if (!input.has_value()) {
+    const auto bookInput = readLine("所属书籍编号（输入 0 返回）: ");
+    if (!bookInput.has_value()) {
         return false;
     }
-
+    const std::string bookValue = text::trim(*bookInput);
+    if (bookValue == "0") {
+        std::cout << "已取消，未做任何修改。\n";
+        return true;
+    }
     int bookId = 0;
-    if (!parsePositiveInt(*input, bookId)) {
+    if (!parsePositiveInt(bookValue, bookId)) {
         std::cout << "请输入有效的数字编号。\n";
+        return true;
+    }
+    const Book* book = library_.findBook(bookId);
+    if (book == nullptr) {
+        std::cout << "书籍编号 " << bookId << " 不存在，未添加馆藏。\n";
+        return true;
+    }
+    std::cout << "所属书籍：《" << book->title << "》";
+    const std::string categoryLabel = categoryLabelOf(library_, book->categoryId);
+    if (!categoryLabel.empty()) {
+        std::cout << "  分类：" << categoryLabel;
+    }
+    std::cout << "\n";
+
+    const auto dateInput =
+        readLine("入库日期（直接回车使用今天，输入 - 表示未登记）: ");
+    if (!dateInput.has_value()) {
+        return false;
+    }
+    const std::string dateValue = text::trim(*dateInput);
+    std::optional<date_util::Date> receivedOn;
+    if (dateValue == "-") {
+        receivedOn.reset();
+    } else if (dateValue.empty()) {
+        receivedOn = localToday();
+    } else {
+        date_util::Date parsed;
+        if (!date_util::tryParse(dateValue, parsed)) {
+            std::cout << "入库日期不合法，请输入 YYYY-MM-DD、- 或直接回车。\n";
+            return true;
+        }
+        receivedOn = parsed;
+    }
+
+    const auto locationInput = readLine("存放位置（直接回车表示未登记）: ");
+    if (!locationInput.has_value()) {
+        return false;
+    }
+    const std::string location = text::trim(*locationInput);
+
+    BookCopy preview;
+    preview.receivedOn = receivedOn;
+    preview.location = location;
+    std::cout << "新增馆藏确认：所属书籍《" << book->title << "》，"
+              << copyMetadataText(preview) << "。\n";
+    const auto answer = readLine("确认新增吗？(y/N): ");
+    if (!answer.has_value()) {
+        return false;
+    }
+    if (!confirmed(*answer)) {
+        std::cout << "已取消，未做任何修改。\n";
         return true;
     }
 
     int copyId = 0;
     Library candidate = library_;
-    switch (candidate.addCopy(bookId, &copyId)) {
-        case AddCopyStatus::Ok:
+    switch (candidate.addCopy(bookId, receivedOn, location, &copyId)) {
+        case AddCopyStatus::Ok: {
             if (!saveCandidate(candidate)) {
                 return true;
             }
             library_ = std::move(candidate);
-            std::cout << "已添加馆藏，馆藏编号 " << copyId
-                      << "（所属书籍 " << bookId << "）。\n";
+            const BookCopy* added = library_.findCopy(copyId);
+            std::cout << "已添加馆藏，馆藏编号 " << copyId << "（所属书籍 "
+                      << bookId << "）";
+            if (added != nullptr) {
+                std::cout << "，" << copyMetadataText(*added);
+            }
+            std::cout << "。\n";
             break;
+        }
         case AddCopyStatus::BookNotFound:
             std::cout << "书籍编号 " << bookId << " 不存在，未添加馆藏。\n";
+            break;
+        case AddCopyStatus::InvalidDate:
+            std::cout << "入库日期不合法，未添加馆藏。\n";
             break;
         case AddCopyStatus::CopyIdExhausted:
             std::cout << "馆藏编号已用尽，无法继续添加馆藏。\n";
@@ -376,16 +488,9 @@ bool ConsoleMenu::searchFlow(bool byAuthor) {
             std::cout << "        馆藏：暂无（本馆暂未收藏）\n";
             continue;
         }
-        std::cout << "        馆藏编号: ";
-        for (std::size_t i = 0; i < copies.size(); ++i) {
-            if (i != 0) {
-                std::cout << "，";
-            }
-            std::cout << copies[i].id
-                      << (library_.isCopyOnLoan(copies[i].id) ? "（已借出）"
-                                                              : "（可借）");
+        for (const BookCopy& copy : copies) {
+            std::cout << "        " << copyDisplayLine(library_, copy) << "\n";
         }
-        std::cout << "\n";
     }
     return true;
 }
@@ -692,6 +797,171 @@ bool ConsoleMenu::changeBookCategoryFlow() {
     return true;
 }
 
+bool ConsoleMenu::copyInfoMenuFlow() {
+    while (true) {
+        std::cout << "\n-- 馆藏信息管理 --\n"
+                  << "1. 按馆藏编号查询\n"
+                  << "2. 修改馆藏的入库日期与存放位置\n"
+                  << "0. 返回主菜单\n";
+        const auto input = readLine("请选择操作编号（0-2）: ");
+        if (!input.has_value()) {
+            return false;
+        }
+        const std::string value = text::trim(*input);
+        if (value == "0") {
+            return true;
+        }
+        int choice = 0;
+        if (!parsePositiveInt(value, choice) || choice < 1 || choice > 2) {
+            std::cout << "无效的选项，请输入 0 到 2 之间的数字。\n";
+            continue;
+        }
+        if (choice == 1) {
+            if (!queryCopyFlow()) {
+                return false;
+            }
+        } else if (!updateCopyInfoFlow()) {
+            return false;
+        }
+    }
+}
+
+bool ConsoleMenu::queryCopyFlow() {
+    std::cout << "\n-- 按馆藏编号查询 --\n";
+    const auto input = readLine("馆藏编号（输入 0 返回）: ");
+    if (!input.has_value()) {
+        return false;
+    }
+    const std::string value = text::trim(*input);
+    if (value == "0") {
+        std::cout << "已返回。\n";
+        return true;
+    }
+    int copyId = 0;
+    if (!parsePositiveInt(value, copyId)) {
+        std::cout << "请输入有效的数字编号。\n";
+        return true;
+    }
+    const BookCopy* copy = library_.findCopy(copyId);
+    if (copy == nullptr) {
+        std::cout << "馆藏编号 " << copyId << " 不存在。\n";
+        return true;
+    }
+    printCopyDetail(library_, *copy);
+    return true;
+}
+
+bool ConsoleMenu::updateCopyInfoFlow() {
+    std::cout << "\n-- 修改馆藏信息 --\n";
+    const auto idInput = readLine("馆藏编号（输入 0 返回）: ");
+    if (!idInput.has_value()) {
+        return false;
+    }
+    const std::string idValue = text::trim(*idInput);
+    if (idValue == "0") {
+        std::cout << "已返回。\n";
+        return true;
+    }
+    int copyId = 0;
+    if (!parsePositiveInt(idValue, copyId)) {
+        std::cout << "请输入有效的数字编号。\n";
+        return true;
+    }
+    const BookCopy* copy = library_.findCopy(copyId);
+    if (copy == nullptr) {
+        std::cout << "馆藏编号 " << copyId << " 不存在。\n";
+        return true;
+    }
+    std::cout << "当前信息：\n";
+    printCopyDetail(library_, *copy);
+
+    const auto dateInput = readLine(
+        "入库日期（直接回车保留原值，输入 - 清空为未登记，或输入 "
+        "YYYY-MM-DD）: ");
+    if (!dateInput.has_value()) {
+        return false;
+    }
+    const std::string dateValue = text::trim(*dateInput);
+    std::optional<date_util::Date> newDate = copy->receivedOn;
+    if (dateValue == "-") {
+        newDate.reset();
+    } else if (!dateValue.empty()) {
+        date_util::Date parsed;
+        if (!date_util::tryParse(dateValue, parsed)) {
+            std::cout << "入库日期不合法，本次修改已取消，未做任何改动。\n";
+            return true;
+        }
+        newDate = parsed;
+    }
+
+    const auto locationInput = readLine(
+        "存放位置（直接回车保留原值，输入 - 清空为未登记，或输入新位置）: ");
+    if (!locationInput.has_value()) {
+        return false;
+    }
+    const std::string locationValue = text::trim(*locationInput);
+    std::string newLocation = copy->location;
+    if (locationValue == "-") {
+        newLocation.clear();
+    } else if (!locationValue.empty()) {
+        newLocation = locationValue;
+    }
+
+    BookCopy preview = *copy;
+    preview.receivedOn = newDate;
+    preview.location = text::trim(newLocation);
+    bool dateDiffers = preview.receivedOn.has_value() != copy->receivedOn.has_value();
+    if (!dateDiffers && preview.receivedOn.has_value()) {
+        dateDiffers = date_util::compare(preview.receivedOn.value(),
+                                         copy->receivedOn.value()) != 0;
+    }
+    if (!dateDiffers && preview.location == copy->location) {
+        std::cout << "未做任何修改，数据文件未改变。\n";
+        return true;
+    }
+
+    std::cout << "修改后信息：馆藏编号 " << preview.id << "（"
+              << (library_.isCopyOnLoan(preview.id) ? "已借出" : "可借")
+              << "），" << copyMetadataText(preview) << "。\n";
+    const auto answer = readLine("确认修改吗？(y/N): ");
+    if (!answer.has_value()) {
+        return false;
+    }
+    if (!confirmed(*answer)) {
+        std::cout << "已取消，未做任何修改。\n";
+        return true;
+    }
+
+    Library candidate = library_;
+    bool changed = false;
+    switch (candidate.updateCopyInfo(copyId, newDate, newLocation, &changed)) {
+        case UpdateCopyInfoStatus::Ok: {
+            if (!changed) {
+                std::cout << "未做任何修改，数据文件未改变。\n";
+                return true;
+            }
+            if (!saveCandidate(candidate)) {
+                return true;
+            }
+            library_ = std::move(candidate);
+            const BookCopy* updated = library_.findCopy(copyId);
+            std::cout << "已更新馆藏信息，馆藏编号 " << copyId;
+            if (updated != nullptr) {
+                std::cout << "，" << copyMetadataText(*updated);
+            }
+            std::cout << "。\n";
+            break;
+        }
+        case UpdateCopyInfoStatus::NotFound:
+            std::cout << "馆藏编号 " << copyId << " 不存在。\n";
+            break;
+        case UpdateCopyInfoStatus::InvalidDate:
+            std::cout << "入库日期不合法，未做任何修改。\n";
+            break;
+    }
+    return true;
+}
+
 void ConsoleMenu::listBooks() const {
     std::cout << "\n-- 书籍列表 --\n";
     const std::vector<Book>& books = library_.books();
@@ -952,16 +1222,10 @@ bool ConsoleMenu::borrowDetailFlow(int scopeCategoryId,
         std::cout << "  馆藏：暂无（本馆暂未收藏），无法借阅。\n";
         return true;
     }
-    std::cout << "  馆藏编号: ";
-    for (std::size_t i = 0; i < copies.size(); ++i) {
-        if (i != 0) {
-            std::cout << "，";
-        }
-        std::cout << copies[i].id
-                  << (library_.isCopyOnLoan(copies[i].id) ? "（已借出）"
-                                                          : "（可借）");
+    std::cout << "  馆藏明细：\n";
+    for (const BookCopy& copy : copies) {
+        std::cout << "  " << copyDisplayLine(library_, copy) << "\n";
     }
-    std::cout << "\n";
     if (library_.copyAvailabilityOf(bookId).available == 0) {
         std::cout << "  当前暂无可借馆藏，无法确认借阅。\n";
         return true;
@@ -1021,10 +1285,11 @@ bool ConsoleMenu::quickBorrowFlow() {
     }
     std::cout << "馆藏编号 " << copyId;
     if (library_.isCopyOnLoan(copyId)) {
-        std::cout << " 已借出且尚未归还。\n";
+        std::cout << " 已借出且尚未归还（" << copyMetadataText(*copy)
+                  << "）。\n";
         return true;
     }
-    std::cout << "，可借。\n";
+    std::cout << "，可借（" << copyMetadataText(*copy) << "）。\n";
     return borrowConfirmationFlow(copyId);
 }
 
@@ -1059,7 +1324,11 @@ bool ConsoleMenu::borrowConfirmationFlow(int copyId) {
     if (book != nullptr) {
         std::cout << "，《" << book->title << "》";
     }
-    std::cout << "，馆藏编号 " << copyId << "，借出日期 "
+    std::cout << "，馆藏编号 " << copyId;
+    if (copy != nullptr) {
+        std::cout << "（" << copyMetadataText(*copy) << "）";
+    }
+    std::cout << "，借出日期 "
               << date_util::format(today) << "，应还日期 "
               << date_util::format(due) << "。\n";
     const auto answer = readLine("确认借阅吗？(y/N): ");

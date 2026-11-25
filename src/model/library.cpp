@@ -77,8 +77,19 @@ AddBookStatus Library::addBook(const std::string& rawTitle,
 }
 
 AddCopyStatus Library::addCopy(int bookId, int* outCopyId) {
+    // 兼容入口：创建的副本入库日期与存放位置均未知。
+    return addCopy(bookId, std::nullopt, std::string(), outCopyId);
+}
+
+AddCopyStatus Library::addCopy(int bookId,
+                               const std::optional<date_util::Date>& receivedOn,
+                               const std::string& location,
+                               int* outCopyId) {
     if (findBook(bookId) == nullptr) {
         return AddCopyStatus::BookNotFound;
+    }
+    if (receivedOn.has_value() && !date_util::isValid(receivedOn.value())) {
+        return AddCopyStatus::InvalidDate;
     }
     if (nextCopyId_ > kMaxId) {
         return AddCopyStatus::CopyIdExhausted;
@@ -88,12 +99,48 @@ AddCopyStatus Library::addCopy(int bookId, int* outCopyId) {
     copy.id = static_cast<int>(nextCopyId_);
     ++nextCopyId_;
     copy.bookId = bookId;
+    copy.receivedOn = receivedOn;
+    copy.location = text::trim(location);
     copies_.push_back(copy);
 
     if (outCopyId != nullptr) {
         *outCopyId = copy.id;
     }
     return AddCopyStatus::Ok;
+}
+
+UpdateCopyInfoStatus Library::updateCopyInfo(
+    int copyId,
+    const std::optional<date_util::Date>& receivedOn,
+    const std::string& location,
+    bool* changed) {
+    if (changed != nullptr) {
+        *changed = false;
+    }
+    if (receivedOn.has_value() && !date_util::isValid(receivedOn.value())) {
+        return UpdateCopyInfoStatus::InvalidDate;
+    }
+    for (BookCopy& copy : copies_) {
+        if (copy.id != copyId) {
+            continue;
+        }
+        const std::string normalizedLocation = text::trim(location);
+        bool dateDiffers = copy.receivedOn.has_value() != receivedOn.has_value();
+        if (!dateDiffers && copy.receivedOn.has_value()) {
+            dateDiffers = date_util::compare(copy.receivedOn.value(),
+                                             receivedOn.value()) != 0;
+        }
+        if (!dateDiffers && copy.location == normalizedLocation) {
+            return UpdateCopyInfoStatus::Ok;
+        }
+        copy.receivedOn = receivedOn;
+        copy.location = normalizedLocation;
+        if (changed != nullptr) {
+            *changed = true;
+        }
+        return UpdateCopyInfoStatus::Ok;
+    }
+    return UpdateCopyInfoStatus::NotFound;
 }
 
 AddReaderStatus Library::addReader(const std::string& rawName,
@@ -778,6 +825,7 @@ bool Library::restoreFromSnapshot(const LibrarySnapshot& snapshot,
     }
 
     std::set<int> copyIds;
+    std::vector<BookCopy> normalizedCopies;
     for (const BookCopy& copy : snapshot.copies) {
         if (copy.id <= 0) {
             error = "馆藏编号必须为正整数：" + id_text(copy.id) + "。";
@@ -792,6 +840,14 @@ bool Library::restoreFromSnapshot(const LibrarySnapshot& snapshot,
                     id_text(copy.bookId) + " 不存在。";
             return false;
         }
+        BookCopy normalized = copy;
+        if (copy.receivedOn.has_value() &&
+            !date_util::isValid(copy.receivedOn.value())) {
+            error = "馆藏编号 " + id_text(copy.id) + " 的入库日期不合法。";
+            return false;
+        }
+        normalized.location = text::trim(copy.location);
+        normalizedCopies.push_back(std::move(normalized));
     }
 
     std::set<int> readerIds;
@@ -934,7 +990,7 @@ bool Library::restoreFromSnapshot(const LibrarySnapshot& snapshot,
     nextCategoryId_ = compute_next_id(categoryIdList);
 
     books_ = std::move(normalizedBooks);
-    copies_ = snapshot.copies;
+    copies_ = std::move(normalizedCopies);
     readers_ = snapshot.readers;
     loans_ = snapshot.loans;
     categories_ = std::move(categories);
