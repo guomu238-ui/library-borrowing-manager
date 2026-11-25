@@ -1,12 +1,37 @@
 #include "model/library.h"
 
 #include <algorithm>
+#include <limits>
+#include <map>
+#include <set>
+#include <string>
 
 #include "util/text.h"
+
+Library::Library() { initializeDefaultCategories(); }
+
+void Library::initializeDefaultCategories() {
+    categories_.clear();
+    categories_.push_back(Category{kSystemCategoryId, kSystemCategoryName});
+    categories_.push_back(Category{2, "文学"});
+    categories_.push_back(Category{3, "计算机"});
+    categories_.push_back(Category{4, "历史"});
+    categories_.push_back(Category{5, "科学"});
+    categories_.push_back(Category{6, "艺术"});
+    nextCategoryId_ = 7;
+}
+
+AddBookStatus Library::addBook(const std::string& title,
+                               const std::string& author,
+                               const std::string& isbn,
+                               int* outBookId) {
+    return addBook(title, author, isbn, kSystemCategoryId, outBookId);
+}
 
 AddBookStatus Library::addBook(const std::string& rawTitle,
                                const std::string& rawAuthor,
                                const std::string& rawIsbn,
+                               int categoryId,
                                int* outBookId) {
     const std::string title = text::trim(rawTitle);
     const std::string author = text::trim(rawAuthor);
@@ -27,12 +52,22 @@ AddBookStatus Library::addBook(const std::string& rawTitle,
     if (isbnExists) {
         return AddBookStatus::DuplicateIsbn;
     }
+    if (findCategory(categoryId) == nullptr) {
+        return AddBookStatus::CategoryNotFound;
+    }
+
+    // 编号用尽后返回明确失败，不递增计数器、不修改已有数据。
+    if (nextBookId_ > kMaxId) {
+        return AddBookStatus::BookIdExhausted;
+    }
 
     Book book;
-    book.id = nextBookId_++;
+    book.id = static_cast<int>(nextBookId_);
+    ++nextBookId_;
     book.title = title;
     book.author = author;
     book.isbn = isbn;
+    book.categoryId = categoryId;
     books_.push_back(book);
 
     if (outBookId != nullptr) {
@@ -45,9 +80,13 @@ AddCopyStatus Library::addCopy(int bookId, int* outCopyId) {
     if (findBook(bookId) == nullptr) {
         return AddCopyStatus::BookNotFound;
     }
+    if (nextCopyId_ > kMaxId) {
+        return AddCopyStatus::CopyIdExhausted;
+    }
 
     BookCopy copy;
-    copy.id = nextCopyId_++;
+    copy.id = static_cast<int>(nextCopyId_);
+    ++nextCopyId_;
     copy.bookId = bookId;
     copies_.push_back(copy);
 
@@ -63,9 +102,13 @@ AddReaderStatus Library::addReader(const std::string& rawName,
     if (name.empty()) {
         return AddReaderStatus::EmptyName;
     }
+    if (nextReaderId_ > kMaxId) {
+        return AddReaderStatus::ReaderIdExhausted;
+    }
 
     Reader reader;
-    reader.id = nextReaderId_++;
+    reader.id = static_cast<int>(nextReaderId_);
+    ++nextReaderId_;
     reader.name = name;
     readers_.push_back(reader);
 
@@ -73,6 +116,193 @@ AddReaderStatus Library::addReader(const std::string& rawName,
         *outReaderId = reader.id;
     }
     return AddReaderStatus::Ok;
+}
+
+const Category* Library::findCategory(int categoryId) const noexcept {
+    for (const Category& category : categories_) {
+        if (category.id == categoryId) {
+            return &category;
+        }
+    }
+    return nullptr;
+}
+
+AddCategoryStatus Library::addCategory(const std::string& rawName,
+                                       int* outCategoryId) {
+    const std::string name = text::trim(rawName);
+    if (name.empty()) {
+        return AddCategoryStatus::EmptyName;
+    }
+    if (name == kOverviewName) {
+        return AddCategoryStatus::ReservedName;
+    }
+    const bool nameExists =
+        std::any_of(categories_.begin(), categories_.end(),
+                    [&name](const Category& category) {
+                        return category.name == name;
+                    });
+    if (nameExists) {
+        return AddCategoryStatus::DuplicateName;
+    }
+    if (nextCategoryId_ > kMaxId) {
+        return AddCategoryStatus::CategoryIdExhausted;
+    }
+
+    Category category;
+    category.id = static_cast<int>(nextCategoryId_);
+    ++nextCategoryId_;
+    category.name = name;
+    categories_.push_back(category);
+
+    if (outCategoryId != nullptr) {
+        *outCategoryId = category.id;
+    }
+    return AddCategoryStatus::Ok;
+}
+
+RenameCategoryStatus Library::renameCategory(int categoryId,
+                                             const std::string& rawName) {
+    if (findCategory(categoryId) == nullptr) {
+        return RenameCategoryStatus::NotFound;
+    }
+    if (categoryId == kSystemCategoryId) {
+        return RenameCategoryStatus::SystemCategory;
+    }
+    const std::string name = text::trim(rawName);
+    if (name.empty()) {
+        return RenameCategoryStatus::EmptyName;
+    }
+    if (name == kOverviewName) {
+        return RenameCategoryStatus::ReservedName;
+    }
+    const bool nameExists =
+        std::any_of(categories_.begin(), categories_.end(),
+                    [&name, categoryId](const Category& category) {
+                        return category.id != categoryId &&
+                               category.name == name;
+                    });
+    if (nameExists) {
+        return RenameCategoryStatus::DuplicateName;
+    }
+
+    for (Category& category : categories_) {
+        if (category.id == categoryId) {
+            category.name = name;
+            break;
+        }
+    }
+    return RenameCategoryStatus::Ok;
+}
+
+CategoryDeleteImpact Library::categoryDeleteImpact(int categoryId) const {
+    CategoryDeleteImpact impact;
+    const Category* category = findCategory(categoryId);
+    if (category == nullptr) {
+        return impact;
+    }
+    impact.exists = true;
+    impact.isSystem = categoryId == kSystemCategoryId;
+    for (const Book& book : books_) {
+        if (book.categoryId != categoryId) {
+            continue;
+        }
+        ++impact.bookCount;
+        impact.copyCount += copyCountOf(book.id);
+    }
+    return impact;
+}
+
+DeleteCategoryStatus Library::deleteCategory(int categoryId,
+                                             int targetCategoryId) {
+    if (findCategory(categoryId) == nullptr) {
+        return DeleteCategoryStatus::NotFound;
+    }
+    if (categoryId == kSystemCategoryId) {
+        return DeleteCategoryStatus::SystemCategory;
+    }
+
+    const bool hasBooks =
+        std::any_of(books_.begin(), books_.end(),
+                    [categoryId](const Book& book) {
+                        return book.categoryId == categoryId;
+                    });
+    if (hasBooks) {
+        if (targetCategoryId == categoryId) {
+            return DeleteCategoryStatus::TargetIsSource;
+        }
+        if (findCategory(targetCategoryId) == nullptr) {
+            return DeleteCategoryStatus::TargetNotFound;
+        }
+        for (Book& book : books_) {
+            if (book.categoryId == categoryId) {
+                book.categoryId = targetCategoryId;
+            }
+        }
+    }
+
+    categories_.erase(
+        std::remove_if(categories_.begin(), categories_.end(),
+                       [categoryId](const Category& category) {
+                           return category.id == categoryId;
+                       }),
+        categories_.end());
+    return DeleteCategoryStatus::Ok;
+}
+
+ChangeCategoryStatus Library::changeBookCategory(int bookId,
+                                                 int categoryId) {
+    if (findBook(bookId) == nullptr) {
+        return ChangeCategoryStatus::BookNotFound;
+    }
+    if (findCategory(categoryId) == nullptr) {
+        return ChangeCategoryStatus::CategoryNotFound;
+    }
+    for (Book& book : books_) {
+        if (book.id == bookId) {
+            book.categoryId = categoryId;
+            break;
+        }
+    }
+    return ChangeCategoryStatus::Ok;
+}
+
+std::vector<CategorySummary> Library::categorySummaries() const {
+    std::vector<CategorySummary> summaries;
+    summaries.reserve(categories_.size());
+    for (const Category& category : categories_) {
+        CategorySummary summary;
+        summary.categoryId = category.id;
+        summary.name = category.name;
+        for (const Book& book : books_) {
+            if (book.categoryId != category.id) {
+                continue;
+            }
+            ++summary.bookCount;
+            const CopyAvailability availability = copyAvailabilityOf(book.id);
+            summary.copyCount += availability.total;
+            summary.borrowedCount += availability.borrowed;
+            summary.availableCount += availability.available;
+        }
+        summaries.push_back(std::move(summary));
+    }
+    std::sort(summaries.begin(), summaries.end(),
+              [](const CategorySummary& left, const CategorySummary& right) {
+                  return left.categoryId < right.categoryId;
+              });
+    return summaries;
+}
+
+CatalogSummary Library::catalogSummary() const {
+    CatalogSummary summary;
+    summary.bookCount = books_.size();
+    for (const BookCopy& copy : copies_) {
+        ++summary.copyCount;
+        if (isCopyOnLoan(copy.id)) {
+            ++summary.borrowedCount;
+        }
+    }
+    summary.availableCount = summary.copyCount - summary.borrowedCount;
+    return summary;
 }
 
 const Reader* Library::findReader(int readerId) const noexcept {
@@ -125,6 +355,54 @@ std::vector<Book> Library::searchByAuthor(const std::string& keyword) const {
     return matches;
 }
 
+std::vector<Book> Library::booksInScope(int scopeCategoryId) const {
+    std::vector<Book> matches;
+    for (const Book& book : books_) {
+        if (scopeCategoryId == 0 || book.categoryId == scopeCategoryId) {
+            matches.push_back(book);
+        }
+    }
+    return matches;
+}
+
+std::vector<Book> Library::searchByTitleInScope(
+    int scopeCategoryId, const std::string& keyword) const {
+    std::vector<Book> matches;
+    const std::string needle = text::toLowerAscii(text::trim(keyword));
+    if (needle.empty()) {
+        return matches;
+    }
+    for (const Book& book : books_) {
+        if (scopeCategoryId != 0 && book.categoryId != scopeCategoryId) {
+            continue;
+        }
+        if (text::toLowerAscii(book.title).find(needle) !=
+            std::string::npos) {
+            matches.push_back(book);
+        }
+    }
+    return matches;
+}
+
+std::vector<Book> Library::searchByAuthorInScope(
+    int scopeCategoryId, const std::string& keyword) const {
+    std::vector<Book> matches;
+    const std::string needle = text::toLowerAscii(text::trim(keyword));
+    if (needle.empty()) {
+        return matches;
+    }
+    for (const Book& book : books_) {
+        if (scopeCategoryId != 0 && book.categoryId != scopeCategoryId) {
+            continue;
+        }
+        if (text::toLowerAscii(book.author).find(needle) !=
+            std::string::npos) {
+            matches.push_back(book);
+        }
+    }
+    return matches;
+}
+
 std::vector<BookCopy> Library::copiesOf(int bookId) const {
     std::vector<BookCopy> result;
     for (const BookCopy& copy : copies_) {
@@ -141,6 +419,21 @@ std::size_t Library::copyCountOf(int bookId) const {
                       [bookId](const BookCopy& copy) {
                           return copy.bookId == bookId;
                       }));
+}
+
+CopyAvailability Library::copyAvailabilityOf(int bookId) const {
+    CopyAvailability availability;
+    for (const BookCopy& copy : copies_) {
+        if (copy.bookId != bookId) {
+            continue;
+        }
+        ++availability.total;
+        if (isCopyOnLoan(copy.id)) {
+            ++availability.borrowed;
+        }
+    }
+    availability.available = availability.total - availability.borrowed;
+    return availability;
 }
 
 const BookCopy* Library::findCopy(int copyId) const noexcept {
@@ -171,6 +464,16 @@ BorrowLoanStatus Library::borrowBook(int readerId,
     if (findReader(readerId) == nullptr) {
         return BorrowLoanStatus::ReaderNotFound;
     }
+
+    // 读者资格在业务层判断：有逾期记录优先提示冻结，未逾期才看上限。
+    const BorrowEligibility eligibility = borrowEligibility(readerId, borrowedOn);
+    if (eligibility.status == BorrowEligibilityStatus::HasOverdue) {
+        return BorrowLoanStatus::HasOverdue;
+    }
+    if (eligibility.status == BorrowEligibilityStatus::LimitReached) {
+        return BorrowLoanStatus::LimitReached;
+    }
+
     if (findCopy(copyId) == nullptr) {
         return BorrowLoanStatus::CopyNotFound;
     }
@@ -203,8 +506,14 @@ BorrowLoanStatus Library::borrowBook(int readerId,
         return BorrowLoanStatus::BorrowedBeforePreviousReturn;
     }
 
+    // 借阅编号用尽时返回明确失败，不新增记录、不改动已有数据。
+    if (nextLoanId_ > kMaxId) {
+        return BorrowLoanStatus::LoanIdExhausted;
+    }
+
     Loan loan;
-    loan.id = nextLoanId_++;
+    loan.id = static_cast<int>(nextLoanId_);
+    ++nextLoanId_;
     loan.readerId = readerId;
     loan.copyId = copyId;
     loan.borrowedOn = borrowedOn;
@@ -251,6 +560,76 @@ bool Library::isCopyOnLoan(int copyId) const noexcept {
                        });
 }
 
+std::size_t Library::activeLoanCount(int readerId) const noexcept {
+    return static_cast<std::size_t>(
+        std::count_if(loans_.begin(), loans_.end(),
+                      [readerId](const Loan& loan) {
+                          return loan.readerId == readerId &&
+                                 !loan.returnedOn.has_value();
+                      }));
+}
+
+bool Library::isLoanOverdue(const Loan& loan,
+                            const date_util::Date& today) const noexcept {
+    if (loan.returnedOn.has_value()) {
+        return false;
+    }
+    // 严格晚于应还日期才算逾期：应还当天仍可操作。
+    return date_util::compare(today, loan.dueOn) > 0;
+}
+
+std::size_t Library::overdueLoanCount(int readerId,
+                                      const date_util::Date& today) const noexcept {
+    return static_cast<std::size_t>(
+        std::count_if(loans_.begin(), loans_.end(),
+                      [this, readerId, &today](const Loan& loan) {
+                          return loan.readerId == readerId &&
+                                 isLoanOverdue(loan, today);
+                      }));
+}
+
+BorrowEligibility Library::borrowEligibility(int readerId,
+                                             const date_util::Date& today) const {
+    BorrowEligibility result;
+    if (!date_util::isValid(today)) {
+        result.status = BorrowEligibilityStatus::InvalidDate;
+        return result;
+    }
+    if (findReader(readerId) == nullptr) {
+        result.status = BorrowEligibilityStatus::ReaderNotFound;
+        return result;
+    }
+
+    for (const Loan& loan : loans_) {
+        if (loan.readerId != readerId || loan.returnedOn.has_value()) {
+            continue;
+        }
+        ++result.activeCount;
+        if (isLoanOverdue(loan, today)) {
+            ++result.overdueCount;
+        }
+    }
+
+    if (result.overdueCount > 0) {
+        result.status = BorrowEligibilityStatus::HasOverdue;
+    } else if (result.activeCount >= kMaxActiveLoans) {
+        result.status = BorrowEligibilityStatus::LimitReached;
+    } else {
+        result.status = BorrowEligibilityStatus::Ok;
+        result.canBorrow = true;
+    }
+    return result;
+}
+
+LoanDisplayState Library::loanDisplayState(
+    const Loan& loan, const date_util::Date& today) const noexcept {
+    if (loan.returnedOn.has_value()) {
+        return LoanDisplayState::Returned;
+    }
+    return isLoanOverdue(loan, today) ? LoanDisplayState::Overdue
+                                      : LoanDisplayState::Active;
+}
+
 std::vector<Loan> Library::loansOfReader(int readerId) const {
     std::vector<Loan> result;
     for (const Loan& loan : loans_) {
@@ -268,4 +647,296 @@ std::size_t Library::unreturnedCountOfReader(int readerId) const {
                           return loan.readerId == readerId &&
                                  !loan.returnedOn.has_value();
                       }));
+}
+
+namespace {
+
+std::string id_text(int id) {
+    return std::to_string(id);
+}
+
+// 恢复后编号必须接在“该类最大已存在编号”之后；空列表从 1 开始。
+// 使用最大值而不是记录条数，才能容忍编号空缺。返回值用 64 位表示，
+// 最大编号为 int 上限时返回 kMaxId+1（即该类编号用尽），不会导致加载失败。
+long long compute_next_id(const std::vector<int>& ids) {
+    int maximum = 0;
+    for (const int id : ids) {
+        if (id > maximum) {
+            maximum = id;
+        }
+    }
+    return static_cast<long long>(maximum) + 1;
+}
+
+}  // namespace
+
+bool Library::restoreFromSnapshot(const LibrarySnapshot& snapshot,
+                                  std::string& error) {
+    error.clear();
+
+    // 分类：旧版 library-data 1 没有分类段，恢复时按规则初始化系统与五个
+    // 预设分类，并把全部旧书归入“未分类”。新格式则完全以文件中的分类为准，
+    // 系统分类缺失、名称不对、编号或名称重复都按损坏数据拒绝。
+    std::vector<Category> categories;
+    std::set<int> categoryIds;
+    std::set<std::string> categoryNames;
+    if (snapshot.legacyV1) {
+        categories = {Category{kSystemCategoryId, kSystemCategoryName},
+                      Category{2, "文学"},
+                      Category{3, "计算机"},
+                      Category{4, "历史"},
+                      Category{5, "科学"},
+                      Category{6, "艺术"}};
+        for (const Category& category : categories) {
+            categoryIds.insert(category.id);
+            categoryNames.insert(category.name);
+        }
+    } else {
+        if (snapshot.categories.empty()) {
+            error = "数据文件缺少分类段（新格式必须包含分类）。";
+            return false;
+        }
+        for (const Category& category : snapshot.categories) {
+            if (category.id <= 0) {
+                error = "分类编号必须为正整数：" + id_text(category.id) + "。";
+                return false;
+            }
+            if (!categoryIds.insert(category.id).second) {
+                error = "分类编号重复：" + id_text(category.id) + "。";
+                return false;
+            }
+            const std::string name = text::trim(category.name);
+            if (name.empty()) {
+                error = "分类编号 " + id_text(category.id) + " 的名称为空。";
+                return false;
+            }
+            if (!categoryNames.insert(name).second) {
+                error = "分类名称重复（忽略首尾空白后）：" + name + "。";
+                return false;
+            }
+            Category normalized = category;
+            normalized.name = name;
+            categories.push_back(std::move(normalized));
+        }
+        if (categoryIds.count(kSystemCategoryId) == 0) {
+            error = "缺少系统分类“未分类”（编号 1）。";
+            return false;
+        }
+        for (const Category& category : categories) {
+            if (category.id == kSystemCategoryId &&
+                category.name != kSystemCategoryName) {
+                error = "系统分类（编号 1）的名称必须是“未分类”，实际为“" +
+                        category.name + "”。";
+                return false;
+            }
+        }
+    }
+
+    std::set<int> bookIds;
+    std::set<std::string> isbns;
+    // ISBN 按与新增相同的规则去掉首尾空白后再查重和保存，避免“ I ”与“I”
+    // 在加载后仍被当作两种不同的 ISBN。
+    std::vector<Book> normalizedBooks;
+    normalizedBooks.reserve(snapshot.books.size());
+    for (const Book& book : snapshot.books) {
+        if (book.id <= 0) {
+            error = "书籍编号必须为正整数：" + id_text(book.id) + "。";
+            return false;
+        }
+        if (!bookIds.insert(book.id).second) {
+            error = "书籍编号重复：" + id_text(book.id) + "。";
+            return false;
+        }
+        if (text::trim(book.title).empty()) {
+            error = "书籍编号 " + id_text(book.id) + " 的书名为空。";
+            return false;
+        }
+        if (text::trim(book.author).empty()) {
+            error = "书籍编号 " + id_text(book.id) + " 的作者为空。";
+            return false;
+        }
+        const std::string isbn = text::trim(book.isbn);
+        if (isbn.empty()) {
+            error = "书籍编号 " + id_text(book.id) + " 的 ISBN 为空。";
+            return false;
+        }
+        if (!isbns.insert(isbn).second) {
+            error = "书籍编号 " + id_text(book.id) +
+                    " 的 ISBN 与已有书籍重复（忽略首尾空白后）：" + isbn + "。";
+            return false;
+        }
+        Book normalized = book;
+        normalized.isbn = isbn;
+        if (snapshot.legacyV1) {
+            normalized.categoryId = kSystemCategoryId;
+        } else if (categoryIds.count(book.categoryId) == 0) {
+            error = "书籍编号 " + id_text(book.id) + " 的分类编号 " +
+                    id_text(book.categoryId) + " 不存在。";
+            return false;
+        }
+        normalizedBooks.push_back(std::move(normalized));
+    }
+
+    std::set<int> copyIds;
+    for (const BookCopy& copy : snapshot.copies) {
+        if (copy.id <= 0) {
+            error = "馆藏编号必须为正整数：" + id_text(copy.id) + "。";
+            return false;
+        }
+        if (!copyIds.insert(copy.id).second) {
+            error = "馆藏编号重复：" + id_text(copy.id) + "。";
+            return false;
+        }
+        if (bookIds.count(copy.bookId) == 0) {
+            error = "馆藏编号 " + id_text(copy.id) + " 的所属书籍编号 " +
+                    id_text(copy.bookId) + " 不存在。";
+            return false;
+        }
+    }
+
+    std::set<int> readerIds;
+    for (const Reader& reader : snapshot.readers) {
+        if (reader.id <= 0) {
+            error = "读者编号必须为正整数：" + id_text(reader.id) + "。";
+            return false;
+        }
+        if (!readerIds.insert(reader.id).second) {
+            error = "读者编号重复：" + id_text(reader.id) + "。";
+            return false;
+        }
+        if (text::trim(reader.name).empty()) {
+            error = "读者编号 " + id_text(reader.id) + " 的姓名为空。";
+            return false;
+        }
+    }
+
+    std::set<int> loanIds;
+    std::map<int, std::vector<const Loan*>> loansByCopy;
+    std::map<int, std::size_t> activeByReader;
+    for (const Loan& loan : snapshot.loans) {
+        const std::string where = "借阅记录编号 " + id_text(loan.id);
+        if (loan.id <= 0) {
+            error = "借阅编号必须为正整数：" + id_text(loan.id) + "。";
+            return false;
+        }
+        if (!loanIds.insert(loan.id).second) {
+            error = "借阅编号重复：" + id_text(loan.id) + "。";
+            return false;
+        }
+        if (readerIds.count(loan.readerId) == 0) {
+            error = where + " 的读者编号 " + id_text(loan.readerId) +
+                    " 不存在。";
+            return false;
+        }
+        if (copyIds.count(loan.copyId) == 0) {
+            error = where + " 的馆藏编号 " + id_text(loan.copyId) +
+                    " 不存在。";
+            return false;
+        }
+        if (!date_util::isValid(loan.borrowedOn)) {
+            error = where + " 的借出日期不合法。";
+            return false;
+        }
+        if (!date_util::isValid(loan.dueOn)) {
+            error = where + " 的应还日期不合法。";
+            return false;
+        }
+        const date_util::Date expectedDue =
+            date_util::addDays(loan.borrowedOn, 30);
+        if (!date_util::isValid(expectedDue) ||
+            date_util::compare(expectedDue, loan.dueOn) != 0) {
+            error = where + " 的应还日期不等于借出日期加 30 天。";
+            return false;
+        }
+        if (loan.returnedOn.has_value()) {
+            if (!date_util::isValid(loan.returnedOn.value())) {
+                error = where + " 的归还日期不合法。";
+                return false;
+            }
+            if (date_util::compare(loan.returnedOn.value(),
+                                   loan.borrowedOn) < 0) {
+                error = where + " 的归还日期早于借出日期。";
+                return false;
+            }
+        } else {
+            ++activeByReader[loan.readerId];
+        }
+        loansByCopy[loan.copyId].push_back(&loan);
+    }
+
+    // 加载时按记录重新计算逾期/在借，不信任文件中的重复状态字段；
+    // 合法的逾期未还记录必须能恢复，只有超出上限的未归还册数才拒绝。
+    for (const auto& entry : activeByReader) {
+        if (entry.second > kMaxActiveLoans) {
+            error = "读者编号 " + id_text(entry.first) + " 有 " +
+                    std::to_string(entry.second) + " 册未归还，超过上限 " +
+                    std::to_string(kMaxActiveLoans) + " 册。";
+            return false;
+        }
+    }
+
+    // 同一册的借阅历史按时间排序后不得重叠：上一条未归还时不能再有更晚的记录，
+    // 已归还时后一条的借出日期不得早于上一条的归还日期（同一天允许）。
+    for (const auto& entry : loansByCopy) {
+        std::vector<const Loan*> ordered = entry.second;
+        std::sort(ordered.begin(), ordered.end(),
+                  [](const Loan* left, const Loan* right) {
+                      const int byDate = date_util::compare(
+                          left->borrowedOn, right->borrowedOn);
+                      if (byDate != 0) {
+                          return byDate < 0;
+                      }
+                      return left->id < right->id;
+                  });
+        for (std::size_t i = 1; i < ordered.size(); ++i) {
+            const Loan& previous = *ordered[i - 1];
+            const Loan& current = *ordered[i];
+            if (!previous.returnedOn.has_value()) {
+                error = "馆藏编号 " + id_text(entry.first) + " 的借阅记录编号 " +
+                        id_text(previous.id) +
+                        " 尚未归还，却还有更晚的借阅记录。";
+                return false;
+            }
+            if (date_util::compare(current.borrowedOn,
+                                   previous.returnedOn.value()) < 0) {
+                error = "馆藏编号 " + id_text(entry.first) + " 的借阅记录编号 " +
+                        id_text(current.id) + " 与既往记录时间重叠。";
+                return false;
+            }
+        }
+    }
+
+    std::vector<int> bookIdList;
+    std::vector<int> copyIdList;
+    std::vector<int> readerIdList;
+    std::vector<int> loanIdList;
+    std::vector<int> categoryIdList;
+    for (const Book& book : snapshot.books) {
+        bookIdList.push_back(book.id);
+    }
+    for (const BookCopy& copy : snapshot.copies) {
+        copyIdList.push_back(copy.id);
+    }
+    for (const Reader& reader : snapshot.readers) {
+        readerIdList.push_back(reader.id);
+    }
+    for (const Loan& loan : snapshot.loans) {
+        loanIdList.push_back(loan.id);
+    }
+    for (const Category& category : categories) {
+        categoryIdList.push_back(category.id);
+    }
+
+    nextBookId_ = compute_next_id(bookIdList);
+    nextCopyId_ = compute_next_id(copyIdList);
+    nextReaderId_ = compute_next_id(readerIdList);
+    nextLoanId_ = compute_next_id(loanIdList);
+    nextCategoryId_ = compute_next_id(categoryIdList);
+
+    books_ = std::move(normalizedBooks);
+    copies_ = snapshot.copies;
+    readers_ = snapshot.readers;
+    loans_ = snapshot.loans;
+    categories_ = std::move(categories);
+    return true;
 }

@@ -5,6 +5,11 @@
 # 早期环境与沙箱验证目录，仅在本地保留
 /verify_build/
 
+# 运行时数据（真实读者与借阅数据不进入 Git）
+/data/
+data/
+*.tmp
+
 # Visual Studio / IDE 本地文件
 .vs/
 *.user

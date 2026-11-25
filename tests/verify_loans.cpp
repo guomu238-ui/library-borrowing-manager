@@ -309,6 +309,588 @@ void checkDueRangeAndOverlap() {
     check(history.loans().size() == 3, "三条借阅记录都保留");
 }
 
+void checkBorrowLimits() {
+    // 场景 1：借阅上限。同一读者借前三册成功，第四册被拒；归还后编号连续。
+    Library lib;
+    int bid = 0;
+    int c1 = 0;
+    int c2 = 0;
+    int c3 = 0;
+    int c4 = 0;
+    int r1 = 0;
+    int r2 = 0;
+    check(lib.addBook("上限测试", "测试", "978-0-00-000000-2", &bid) ==
+              AddBookStatus::Ok,
+          "上限场景登记书籍");
+    check(lib.addCopy(bid, &c1) == AddCopyStatus::Ok &&
+              lib.addCopy(bid, &c2) == AddCopyStatus::Ok &&
+              lib.addCopy(bid, &c3) == AddCopyStatus::Ok &&
+              lib.addCopy(bid, &c4) == AddCopyStatus::Ok,
+          "上限场景登记四册馆藏");
+    check(lib.addReader("甲", &r1) == AddReaderStatus::Ok &&
+              lib.addReader("乙", &r2) == AddReaderStatus::Ok,
+          "上限场景登记两名读者");
+
+    int l1 = 0;
+    int l2 = 0;
+    int l3 = 0;
+    check(lib.borrowBook(r1, c1, makeDate(2026, 1, 1), &l1) ==
+                  BorrowLoanStatus::Ok &&
+              l1 == 1,
+          "上限场景第一册借出成功");
+    check(lib.borrowBook(r1, c2, makeDate(2026, 1, 1), &l2) ==
+                  BorrowLoanStatus::Ok &&
+              l2 == 2,
+          "上限场景第二册借出成功");
+    check(lib.borrowBook(r1, c3, makeDate(2026, 1, 1), &l3) ==
+                  BorrowLoanStatus::Ok &&
+              l3 == 3,
+          "上限场景第三册借出成功");
+
+    BorrowEligibility eligibility = lib.borrowEligibility(r1, makeDate(2026, 1, 1));
+    check(eligibility.activeCount == 3 && eligibility.overdueCount == 0 &&
+              eligibility.status == BorrowEligibilityStatus::LimitReached &&
+              !eligibility.canBorrow,
+          "借满三册后资格为上限受限");
+
+    check(lib.borrowBook(r1, c4, makeDate(2026, 1, 1)) ==
+              BorrowLoanStatus::LimitReached,
+          "借第四册被上限拒绝");
+    check(lib.loans().size() == 3, "上限拒绝不新增记录");
+    check(!lib.isCopyOnLoan(c4), "上限拒绝后第四册仍未借出");
+    check(lib.borrowEligibility(r1, makeDate(2026, 1, 1)).activeCount == 3,
+          "上限拒绝不改变在借册数");
+
+    check(lib.returnBook(1, makeDate(2026, 1, 2)) == ReturnLoanStatus::Ok,
+          "归还一本后有名额");
+    eligibility = lib.borrowEligibility(r1, makeDate(2026, 1, 2));
+    check(eligibility.activeCount == 2 && eligibility.status ==
+              BorrowEligibilityStatus::Ok &&
+              eligibility.canBorrow,
+          "归还一册后恢复借书资格");
+
+    int l4 = 0;
+    check(lib.borrowBook(r1, c4, makeDate(2026, 1, 2), &l4) ==
+                  BorrowLoanStatus::Ok &&
+              l4 == 4,
+          "归还后可以借第四册且编号连续");
+    check(lib.loans().size() == 4, "四次借阅记录都在");
+    check(lib.findLoan(1)->returnedOn.has_value(), "已归还历史仍保留");
+
+    int other = 0;
+    check(lib.borrowBook(r2, c1, makeDate(2026, 1, 3), &other) ==
+                  BorrowLoanStatus::Ok &&
+              other == 5,
+          "另一名读者可以借已归还的馆藏");
+
+    // 场景 2：应还当天不算逾期，次日起冻结。
+    Library boundary;
+    int bbid = 0;
+    int bc1 = 0;
+    int bc2 = 0;
+    int bc3 = 0;
+    int br = 0;
+    check(boundary.addBook("逾期边界", "测试", "978-0-00-000000-3", &bbid) ==
+              AddBookStatus::Ok,
+          "逾期边界登记书籍");
+    check(boundary.addCopy(bbid, &bc1) == AddCopyStatus::Ok &&
+              boundary.addCopy(bbid, &bc2) == AddCopyStatus::Ok &&
+              boundary.addCopy(bbid, &bc3) == AddCopyStatus::Ok,
+          "逾期边界登记三册馆藏");
+    check(boundary.addReader("丙", &br) == AddReaderStatus::Ok,
+          "逾期边界登记读者");
+
+    int bl1 = 0;
+    check(boundary.borrowBook(br, bc1, makeDate(2026, 1, 31), &bl1) ==
+                  BorrowLoanStatus::Ok &&
+              bl1 == 1,
+          "借出后来 30 天应还");
+    check(date_util::format(boundary.findLoan(1)->dueOn) == "2026-03-02",
+          "应还日期为 2026-03-02");
+
+    eligibility = boundary.borrowEligibility(br, makeDate(2026, 3, 2));
+    check(eligibility.overdueCount == 0 && eligibility.canBorrow,
+          "应还当天不算逾期，仍可借");
+    int bl2 = 0;
+    check(boundary.borrowBook(br, bc2, makeDate(2026, 3, 2), &bl2) ==
+                  BorrowLoanStatus::Ok &&
+              bl2 == 2,
+          "应还当天仍可正常借书");
+
+    eligibility = boundary.borrowEligibility(br, makeDate(2026, 3, 3));
+    check(eligibility.overdueCount == 1 &&
+              eligibility.status == BorrowEligibilityStatus::HasOverdue &&
+              !eligibility.canBorrow,
+          "次日起逾期冻结");
+    check(boundary.borrowBook(br, bc3, makeDate(2026, 3, 3)) ==
+              BorrowLoanStatus::HasOverdue,
+          "冻结后借新书被拒");
+    check(boundary.loans().size() == 2 && !boundary.isCopyOnLoan(bc3),
+          "冻结拒绝不新增记录、不占馆藏");
+
+    // 场景 3：有逾期时归还未逾期书不解冻；归还未逾期书本身是允许的。
+    Library partial;
+    int pbid = 0;
+    int pc1 = 0;
+    int pc2 = 0;
+    int pc3 = 0;
+    int pr = 0;
+    check(partial.addBook("部分归还", "测试", "978-0-00-000000-4", &pbid) ==
+              AddBookStatus::Ok,
+          "部分归还登记书籍");
+    check(partial.addCopy(pbid, &pc1) == AddCopyStatus::Ok &&
+              partial.addCopy(pbid, &pc2) == AddCopyStatus::Ok &&
+              partial.addCopy(pbid, &pc3) == AddCopyStatus::Ok,
+          "部分归还登记三册馆藏");
+    check(partial.addReader("丁", &pr) == AddReaderStatus::Ok,
+          "部分归还登记读者");
+
+    int pl1 = 0;
+    int pl2 = 0;
+    int pl3 = 0;
+    check(partial.borrowBook(pr, pc1, makeDate(2026, 1, 1), &pl1) ==
+              BorrowLoanStatus::Ok,
+          "部分归还：第一册借出");
+    check(partial.borrowBook(pr, pc2, makeDate(2026, 1, 2), &pl2) ==
+              BorrowLoanStatus::Ok,
+          "部分归还：第二册借出");
+    check(partial.borrowBook(pr, pc3, makeDate(2026, 1, 15), &pl3) ==
+              BorrowLoanStatus::Ok,
+          "部分归还：第三册未到期");
+
+    eligibility = partial.borrowEligibility(pr, makeDate(2026, 2, 10));
+    check(eligibility.activeCount == 3 && eligibility.overdueCount == 2 &&
+              eligibility.status == BorrowEligibilityStatus::HasOverdue,
+          "在借 3 册其中 2 册逾期");
+
+    check(partial.returnBook(3, makeDate(2026, 2, 10)) ==
+              ReturnLoanStatus::Ok,
+          "逾期期间可以归还未逾期书");
+    eligibility = partial.borrowEligibility(pr, makeDate(2026, 2, 10));
+    check(eligibility.overdueCount == 2 &&
+              eligibility.status == BorrowEligibilityStatus::HasOverdue,
+          "归还未逾期书不能解冻");
+
+    check(partial.returnBook(1, makeDate(2026, 2, 10)) ==
+              ReturnLoanStatus::Ok,
+          "归还第一册逾期书");
+    eligibility = partial.borrowEligibility(pr, makeDate(2026, 2, 10));
+    check(eligibility.overdueCount == 1 &&
+              eligibility.status == BorrowEligibilityStatus::HasOverdue,
+          "只还一册逾期书仍冻结");
+
+    check(partial.returnBook(2, makeDate(2026, 2, 10)) ==
+              ReturnLoanStatus::Ok,
+          "归还第二册逾期书");
+    eligibility = partial.borrowEligibility(pr, makeDate(2026, 2, 10));
+    check(eligibility.activeCount == 0 && eligibility.overdueCount == 0 &&
+              eligibility.status == BorrowEligibilityStatus::Ok &&
+              eligibility.canBorrow,
+          "归还全部逾期书后解冻");
+    check(partial.findLoan(1)->returnedOn.has_value() &&
+              partial.findLoan(2)->returnedOn.has_value(),
+          "已归还的逾期历史仍保留");
+
+    // 场景 4：两册逾期 + 一册未到期，逐步归还到在借 1、逾期 0。
+    Library thaw2;
+    int t2bid = 0;
+    int t2c1 = 0;
+    int t2c2 = 0;
+    int t2c3 = 0;
+    int t2r = 0;
+    check(thaw2.addBook("解冻检查二", "测试", "978-0-00-000000-6", &t2bid) ==
+              AddBookStatus::Ok,
+          "解冻场景二登记书籍");
+    check(thaw2.addCopy(t2bid, &t2c1) == AddCopyStatus::Ok &&
+              thaw2.addCopy(t2bid, &t2c2) == AddCopyStatus::Ok &&
+              thaw2.addCopy(t2bid, &t2c3) == AddCopyStatus::Ok,
+          "解冻场景二登记三册馆藏");
+    check(thaw2.addReader("己", &t2r) == AddReaderStatus::Ok,
+          "解冻场景二登记读者");
+    int tl1 = 0;
+    int tl2 = 0;
+    int tl3 = 0;
+    check(thaw2.borrowBook(t2r, t2c1, makeDate(2026, 1, 1), &tl1) ==
+              BorrowLoanStatus::Ok,
+          "解冻场景二：第一册借出");
+    check(thaw2.borrowBook(t2r, t2c2, makeDate(2026, 1, 2), &tl2) ==
+              BorrowLoanStatus::Ok,
+          "解冻场景二：第二册借出");
+    check(thaw2.borrowBook(t2r, t2c3, makeDate(2026, 1, 15), &tl3) ==
+              BorrowLoanStatus::Ok,
+          "解冻场景二：第三册未到期");
+
+    eligibility = thaw2.borrowEligibility(t2r, makeDate(2026, 2, 10));
+    check(eligibility.activeCount == 3 && eligibility.overdueCount == 2,
+          "解冻场景二：在借 3、逾期 2");
+    check(thaw2.returnBook(1, makeDate(2026, 2, 10)) == ReturnLoanStatus::Ok,
+          "解冻场景二：还一册逾期书");
+    eligibility = thaw2.borrowEligibility(t2r, makeDate(2026, 2, 10));
+    check(eligibility.activeCount == 2 && eligibility.overdueCount == 1 &&
+              eligibility.status == BorrowEligibilityStatus::HasOverdue,
+          "解冻场景二：仍冻结");
+    check(thaw2.borrowBook(t2r, t2c1, makeDate(2026, 2, 10)) ==
+              BorrowLoanStatus::HasOverdue,
+          "解冻场景二：冻结期间借书被拒");
+    check(thaw2.loans().size() == 3, "解冻场景二：拒绝不新增记录");
+
+    check(thaw2.returnBook(2, makeDate(2026, 2, 10)) == ReturnLoanStatus::Ok,
+          "解冻场景二：还清第二册逾期书");
+    eligibility = thaw2.borrowEligibility(t2r, makeDate(2026, 2, 10));
+    check(eligibility.activeCount == 1 && eligibility.overdueCount == 0 &&
+              eligibility.canBorrow,
+          "解冻场景二：在借 1、逾期 0，可继续借");
+    int tl4 = 0;
+    check(thaw2.borrowBook(t2r, t2c1, makeDate(2026, 2, 10), &tl4) ==
+                  BorrowLoanStatus::Ok &&
+              tl4 == 4,
+          "解冻场景二：恢复后借书成功且编号连续");
+
+    // 场景 5：逾期与借满同时存在时优先报逾期；其他读者不受影响。
+    Library priority;
+    int pbid2 = 0;
+    int pb1 = 0;
+    int pb2 = 0;
+    int pb3 = 0;
+    int pb4 = 0;
+    int pa = 0;
+    int pb = 0;
+    check(priority.addBook("优先级", "测试", "978-0-00-000000-7", &pbid2) ==
+              AddBookStatus::Ok,
+          "优先级场景登记书籍");
+    check(priority.addCopy(pbid2, &pb1) == AddCopyStatus::Ok &&
+              priority.addCopy(pbid2, &pb2) == AddCopyStatus::Ok &&
+              priority.addCopy(pbid2, &pb3) == AddCopyStatus::Ok &&
+              priority.addCopy(pbid2, &pb4) == AddCopyStatus::Ok,
+          "优先级场景登记四册馆藏");
+    check(priority.addReader("庚", &pa) == AddReaderStatus::Ok &&
+              priority.addReader("辛", &pb) == AddReaderStatus::Ok,
+          "优先级场景登记两名读者");
+    check(priority.borrowBook(pa, pb1, makeDate(2026, 1, 1), nullptr) ==
+              BorrowLoanStatus::Ok &&
+              priority.borrowBook(pa, pb2, makeDate(2026, 1, 1), nullptr) ==
+                  BorrowLoanStatus::Ok &&
+              priority.borrowBook(pa, pb3, makeDate(2026, 1, 1), nullptr) ==
+                  BorrowLoanStatus::Ok,
+          "优先级场景：借满三册且全部逾期");
+    eligibility = priority.borrowEligibility(pa, makeDate(2026, 2, 10));
+    check(eligibility.status == BorrowEligibilityStatus::HasOverdue &&
+              eligibility.overdueCount == 3,
+          "逾期优先于上限");
+    check(priority.borrowBook(pa, pb4, makeDate(2026, 2, 10)) ==
+              BorrowLoanStatus::HasOverdue,
+          "同时逾期与借满时提示逾期原因");
+    check(priority.borrowBook(pb, pb4, makeDate(2026, 2, 10), nullptr) ==
+              BorrowLoanStatus::Ok,
+          "其他读者不受逾期读者影响");
+
+    // 场景 6：资格查询对不存在读者、非法日期、无记录读者给出明确结果。
+    eligibility = priority.borrowEligibility(99, makeDate(2026, 2, 10));
+    check(eligibility.status == BorrowEligibilityStatus::ReaderNotFound &&
+              !eligibility.canBorrow && eligibility.activeCount == 0,
+          "资格查询：不存在读者");
+    eligibility = priority.borrowEligibility(pa, makeDate(2026, 2, 29));
+    check(eligibility.status == BorrowEligibilityStatus::InvalidDate &&
+              !eligibility.canBorrow,
+          "资格查询：非法日期");
+    int noRecordReader = 0;
+    check(priority.addReader("壬", &noRecordReader) == AddReaderStatus::Ok,
+          "资格查询：登记无记录读者");
+    eligibility =
+        priority.borrowEligibility(noRecordReader, makeDate(2026, 2, 10));
+    check(eligibility.status == BorrowEligibilityStatus::Ok &&
+              eligibility.canBorrow && eligibility.activeCount == 0 &&
+              eligibility.overdueCount == 0,
+          "资格查询：无记录读者可借");
+
+    // 场景 7：展示状态与逾期判断一致。
+    const Loan* activeLoan = thaw2.findLoan(4);
+    check(activeLoan != nullptr &&
+              thaw2.loanDisplayState(*activeLoan, makeDate(2026, 2, 10)) ==
+                  LoanDisplayState::Active,
+          "展示状态：未到期为 Active");
+    check(activeLoan != nullptr &&
+              thaw2.loanDisplayState(*activeLoan, makeDate(2026, 3, 12)) ==
+                  LoanDisplayState::Active,
+          "展示状态：应还当天仍为 Active");
+    check(activeLoan != nullptr &&
+              thaw2.loanDisplayState(*activeLoan, makeDate(2026, 3, 13)) ==
+                  LoanDisplayState::Overdue,
+          "展示状态：次日起为 Overdue");
+    const Loan* returnedLoan = thaw2.findLoan(1);
+    check(returnedLoan != nullptr &&
+              thaw2.loanDisplayState(*returnedLoan, makeDate(2026, 2, 10)) ==
+                  LoanDisplayState::Returned,
+          "展示状态：已归还为 Returned");
+}
+
+void checkAvailability() {
+    Library library;
+
+    int noCopiesBook = 0;
+    check(library.addBook("无副本", "作者A", "ISBN-A", &noCopiesBook) ==
+              AddBookStatus::Ok,
+          "数量汇总：添加无副本书籍");
+    const CopyAvailability emptyOptions =
+        library.copyAvailabilityOf(noCopiesBook);
+    check(emptyOptions.total == 0 && emptyOptions.borrowed == 0 &&
+              emptyOptions.available == 0,
+          "数量汇总：无馆藏书籍为 0/0/0");
+    const CopyAvailability unknown = library.copyAvailabilityOf(9999);
+    check(unknown.total == 0 && unknown.borrowed == 0 && unknown.available == 0,
+          "数量汇总：不存在的书籍为 0/0/0");
+
+    int book = 0;
+    check(library.addBook("借阅测试", "作者B", "ISBN-B", &book) ==
+              AddBookStatus::Ok,
+          "数量汇总：添加有馆藏书籍");
+    int copy1 = 0;
+    int copy2 = 0;
+    int copy3 = 0;
+    library.addCopy(book, &copy1);
+    library.addCopy(book, &copy2);
+    library.addCopy(book, &copy3);
+    CopyAvailability three = library.copyAvailabilityOf(book);
+    check(three.total == 3 && three.borrowed == 0 && three.available == 3,
+          "数量汇总：3 册全部可借");
+
+    int reader1 = 0;
+    int reader2 = 0;
+    library.addReader("张三", &reader1);
+    library.addReader("李四", &reader2);
+
+    int loan1 = 0;
+    int loan2 = 0;
+    check(library.borrowBook(reader1, copy1, makeDate(2026, 1, 5), &loan1) ==
+              BorrowLoanStatus::Ok,
+          "数量汇总：借出第一册");
+    check(library.borrowBook(reader1, copy2, makeDate(2026, 1, 6), &loan2) ==
+              BorrowLoanStatus::Ok,
+          "数量汇总：借出第二册");
+    const CopyAvailability borrowed = library.copyAvailabilityOf(book);
+    check(borrowed.total == 3 && borrowed.borrowed == 2 &&
+              borrowed.available == 1,
+          "数量汇总：借出 2 册后为 3/2/1");
+    check(library.isCopyOnLoan(copy1) && library.isCopyOnLoan(copy2) &&
+              !library.isCopyOnLoan(copy3),
+          "数量汇总：各册状态与汇总一致");
+
+    check(library.borrowBook(reader2, copy1, makeDate(2026, 1, 7)) ==
+              BorrowLoanStatus::AlreadyBorrowed,
+          "数量汇总：重复借出被拒");
+    const CopyAvailability afterFailure = library.copyAvailabilityOf(book);
+    check(afterFailure.total == 3 && afterFailure.borrowed == 2 &&
+              afterFailure.available == 1,
+          "数量汇总：失败借阅不改变数量");
+
+    check(library.returnBook(loan1, makeDate(2026, 1, 10)) ==
+              ReturnLoanStatus::Ok,
+          "数量汇总：归还一册");
+    const CopyAvailability afterReturn = library.copyAvailabilityOf(book);
+    check(afterReturn.total == 3 && afterReturn.borrowed == 1 &&
+              afterReturn.available == 2,
+          "数量汇总：归还后为 3/1/2");
+
+    int loan3 = 0;
+    check(library.borrowBook(reader2, copy1, makeDate(2026, 1, 10), &loan3) ==
+              BorrowLoanStatus::Ok,
+          "数量汇总：同一天再次借出该册");
+    const CopyAvailability afterReborrow = library.copyAvailabilityOf(book);
+    check(afterReborrow.total == 3 && afterReborrow.borrowed == 2 &&
+              afterReborrow.available == 1,
+          "数量汇总：再借后仍为 3/2/1");
+    check(library.loans().size() == 3,
+          "数量汇总：历史记录增加但总册数不变");
+
+    // 另一本书的统计互不影响。
+    const CopyAvailability otherBook =
+        library.copyAvailabilityOf(noCopiesBook);
+    check(otherBook.total == 0 && otherBook.borrowed == 0 &&
+              otherBook.available == 0,
+          "数量汇总：其他书籍统计不受影响");
+
+    // 读者因逾期被冻结时，馆藏对公众的可借册数仍正确显示。
+    int overdueLoan = 0;
+    check(library.borrowBook(reader1, copy3, makeDate(2025, 1, 1),
+                             &overdueLoan) == BorrowLoanStatus::Ok,
+          "数量汇总：借出第三册形成逾期记录");
+    const CopyAvailability allBorrowed = library.copyAvailabilityOf(book);
+    check(allBorrowed.total == 3 && allBorrowed.borrowed == 3 &&
+              allBorrowed.available == 0,
+          "数量汇总：三册全部借出为 3/3/0");
+
+    int frozenBook = 0;
+    check(library.addBook("冻结测试", "作者C", "ISBN-C", &frozenBook) ==
+              AddBookStatus::Ok,
+          "数量汇总：添加冻结场景书籍");
+    int frozenCopy1 = 0;
+    int frozenCopy2 = 0;
+    library.addCopy(frozenBook, &frozenCopy1);
+    library.addCopy(frozenBook, &frozenCopy2);
+    check(library.borrowBook(reader1, frozenCopy1, makeDate(2026, 1, 20)) ==
+              BorrowLoanStatus::HasOverdue,
+          "数量汇总：冻结读者借书被拒");
+    const CopyAvailability frozenAvailability =
+        library.copyAvailabilityOf(frozenBook);
+    check(frozenAvailability.total == 2 && frozenAvailability.borrowed == 0 &&
+              frozenAvailability.available == 2,
+          "数量汇总：冻结读者被拒不影响可借册数");
+
+    // 书名搜索与作者搜索命中的书籍，汇总结果与列表一致。
+    const std::vector<Book> byTitle = library.searchByTitle("借阅");
+    check(byTitle.size() == 1 && byTitle[0].id == book,
+          "数量汇总：书名搜索匹配");
+    const std::vector<Book> byAuthor = library.searchByAuthor("作者B");
+    check(byAuthor.size() == 1 && byAuthor[0].id == book,
+          "数量汇总：作者搜索匹配");
+    const CopyAvailability searchAvailability =
+        library.copyAvailabilityOf(byTitle[0].id);
+    check(searchAvailability.total == 3 && searchAvailability.borrowed == 3 &&
+              searchAvailability.available == 0,
+          "数量汇总：搜索结果与汇总一致");
+}
+
+/// 全库总览（“全部”）必须计入暂未指定分类的书籍，且与各分类汇总之和一致。
+void checkCatalogSummary() {
+    Library library;
+
+    int categorized = 0;
+    check(library.addBook("已归类", "作者甲", "ISBN-1", 2, &categorized) ==
+              AddBookStatus::Ok,
+          "全部总览：添加已归类书籍");
+    int copy1 = 0;
+    int copy2 = 0;
+    library.addCopy(categorized, &copy1);
+    library.addCopy(categorized, &copy2);
+
+    int uncategorized = 0;
+    check(library.addBook("暂未指定分类无副本", "作者乙", "ISBN-2",
+                          &uncategorized) == AddBookStatus::Ok,
+          "全部总览：添加暂未指定分类的无副本书籍");
+    int uncategorizedLoanBook = 0;
+    check(library.addBook("暂未指定分类有借出", "作者丙", "ISBN-3",
+                          &uncategorizedLoanBook) == AddBookStatus::Ok,
+          "全部总览：添加暂未指定分类的有副本书籍");
+    int uncategorizedCopy = 0;
+    library.addCopy(uncategorizedLoanBook, &uncategorizedCopy);
+
+    int readerId = 0;
+    library.addReader("王五", &readerId);
+    check(library.borrowBook(readerId, copy1, makeDate(2026, 1, 5)) ==
+              BorrowLoanStatus::Ok,
+          "全部总览：已归类书籍借出一册");
+    check(library.borrowBook(readerId, uncategorizedCopy,
+                             makeDate(2026, 1, 6)) == BorrowLoanStatus::Ok,
+          "全部总览：暂未指定分类的书籍借出一册");
+
+    const CatalogSummary all = library.catalogSummary();
+    check(all.bookCount == 3 && all.copyCount == 3 && all.borrowedCount == 2 &&
+              all.availableCount == 1,
+          "全部总览：3 种书、3 册馆藏、已借 2、可借 1（含暂未指定分类）");
+
+    const std::vector<CategorySummary> summaries = library.categorySummaries();
+    std::size_t bookSum = 0;
+    std::size_t copySum = 0;
+    std::size_t borrowedSum = 0;
+    std::size_t availableSum = 0;
+    for (const CategorySummary& summary : summaries) {
+        bookSum += summary.bookCount;
+        copySum += summary.copyCount;
+        borrowedSum += summary.borrowedCount;
+        availableSum += summary.availableCount;
+        if (summary.categoryId == 2) {
+            check(summary.bookCount == 1 && summary.copyCount == 2 &&
+                      summary.borrowedCount == 1 &&
+                      summary.availableCount == 1,
+                  "全部总览：文学分类只统计自身 1/2/1/1");
+        }
+    }
+    check(bookSum == all.bookCount && copySum == all.copyCount &&
+              borrowedSum == all.borrowedCount &&
+              availableSum == all.availableCount,
+          "全部总览：各分类汇总之和等于全库总览");
+
+    // 保留名称“全部”不能用于普通分类的新建或改名，且不消耗编号。
+    check(library.addCategory(" 全部 ") == AddCategoryStatus::ReservedName,
+          "全部总览：新增裁剪后的“全部”被拒绝");
+    check(library.addCategory("　全部　") == AddCategoryStatus::ReservedName,
+          "全部总览：新增全角空白包围的“全部”被拒绝");
+    check(library.renameCategory(2, "全部") ==
+              RenameCategoryStatus::ReservedName,
+          "全部总览：改名到“全部”被拒绝");
+    int newCategory = 0;
+    check(library.addCategory("旅行", &newCategory) == AddCategoryStatus::Ok &&
+              newCategory == 7,
+          "全部总览：被拒绝后分类编号未被消耗");
+}
+
+void checkBorrowBrowsing() {
+    Library library;
+
+    int literature = 0;
+    check(library.addBook("C++ Primer", "Stanley", "B-1", 2, &literature) ==
+              AddBookStatus::Ok,
+          "借书浏览：添加文学分类书籍");
+    int literatureCopy = 0;
+    library.addCopy(literature, &literatureCopy);
+
+    int uncategorized = 0;
+    check(library.addBook("算法导论", "Cormen", "B-2", &uncategorized) ==
+              AddBookStatus::Ok,
+          "借书浏览：添加暂未指定分类的有副本书籍");
+    int uncategorizedCopy = 0;
+    library.addCopy(uncategorized, &uncategorizedCopy);
+
+    int noCopyBook = 0;
+    check(library.addBook("无副本之书", "佚名", "B-3", &noCopyBook) ==
+              AddBookStatus::Ok,
+          "借书浏览：添加暂未指定分类的无副本书籍");
+
+    int travel = 0;
+    check(library.addCategory("旅行", &travel) == AddCategoryStatus::Ok,
+          "借书浏览：新增普通分类");
+    int travelBook = 0;
+    check(library.addBook("旅行指南", "Lonely", "B-4", travel, &travelBook) ==
+              AddBookStatus::Ok,
+          "借书浏览：添加自定义分类书籍");
+
+    check(library.booksInScope(0).size() == 4,
+          "借书浏览：全部范围包含已分类与暂未指定分类书籍");
+    check(library.booksInScope(2).size() == 1 &&
+              library.booksInScope(2)[0].id == literature,
+          "借书浏览：普通分类只返回自身书籍");
+    check(library.booksInScope(kSystemCategoryId).size() == 2,
+          "借书浏览：系统范围包含两本暂未指定分类的书");
+    check(library.booksInScope(travel).size() == 1,
+          "借书浏览：自定义分类返回自身书籍");
+    check(library.booksInScope(5).empty(),
+          "借书浏览：空分类返回空结果");
+
+    check(library.searchByTitleInScope(0, "primer").size() == 1,
+          "借书浏览：全部范围书名搜索忽略 ASCII 大小写");
+    check(library.searchByTitleInScope(2, "  primer  ").size() == 1,
+          "借书浏览：分类内书名搜索命中并裁剪关键词首尾空白");
+    check(library.searchByTitleInScope(travel, "primer").empty(),
+          "借书浏览：分类内搜索不串到其他分类");
+    check(library.searchByAuthorInScope(0, "cormen").size() == 1,
+          "借书浏览：作者搜索命中暂未指定分类书籍");
+    check(library.searchByAuthorInScope(2, "cormen").empty(),
+          "借书浏览：作者搜索限制在当前分类");
+    check(library.searchByTitleInScope(0, "   ").empty(),
+          "借书浏览：空白关键词返回空结果");
+    check(library.searchByAuthorInScope(0, "不存在").empty(),
+          "借书浏览：无结果时返回空");
+
+    int readerId = 0;
+    library.addReader("浏览读者", &readerId);
+    library.borrowBook(readerId, literatureCopy, makeDate(2026, 2, 1));
+    const std::size_t loansBefore = library.loans().size();
+    library.booksInScope(0);
+    library.searchByTitleInScope(0, "primer");
+    check(library.loans().size() == loansBefore,
+          "借书浏览：浏览与搜索不改变借阅记录");
+}
+
 }  // namespace
 
 int main() {
@@ -316,6 +898,10 @@ int main() {
     checkAddDays();
     checkLoans();
     checkDueRangeAndOverlap();
+    checkBorrowLimits();
+    checkAvailability();
+    checkCatalogSummary();
+    checkBorrowBrowsing();
 
     std::cout << "CHECKS: " << g_checks << "，FAILURES: " << g_failures
               << "\n";

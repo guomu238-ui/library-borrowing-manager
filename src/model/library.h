@@ -1,14 +1,28 @@
 #pragma once
 
 #include <cstddef>
+#include <limits>
 #include <string>
 #include <vector>
 
 #include "model/book.h"
 #include "model/book_copy.h"
+#include "model/category.h"
 #include "model/loan.h"
 #include "model/reader.h"
 #include "util/date.h"
+
+// 四类编号（书籍、馆藏、读者、借阅）与分类编号统一的可分配范围为 1～kMaxId。
+// 用尽后对应的新增操作返回明确的“编号已用尽”，不改动容器、不消耗编号，
+// 也不会写出下次启动无法加载的数据；已有记录仍可查询、归还。
+inline constexpr int kMaxId = std::numeric_limits<int>::max();
+
+// 系统分类“未分类”固定编号为 1，旧数据与未指定分类的书籍都归入这里。
+// 它不可改名、不可删除，也不能再创建同名的普通分类。
+inline constexpr int kSystemCategoryId = kUncategorizedCategoryId;
+inline constexpr const char* kSystemCategoryName = "未分类";
+// 界面“全部”总览的固定名称；不是 Category，也不能用于普通分类命名。
+inline constexpr const char* kOverviewName = "全部";
 
 enum class AddBookStatus {
     Ok,
@@ -16,16 +30,125 @@ enum class AddBookStatus {
     EmptyAuthor,
     EmptyIsbn,
     DuplicateIsbn,
+    // 指定的分类编号不存在；此时不新增书籍、不消耗书籍编号。
+    CategoryNotFound,
+    // 书籍编号已用尽（可分配范围上限为 kMaxId）。
+    BookIdExhausted,
 };
 
 enum class AddCopyStatus {
     Ok,
     BookNotFound,
+    // 馆藏编号已用尽。
+    CopyIdExhausted,
 };
 
 enum class AddReaderStatus {
     Ok,
     EmptyName,
+    // 读者编号已用尽。
+    ReaderIdExhausted,
+};
+
+enum class AddCategoryStatus {
+    Ok,
+    EmptyName,
+    // 去掉首尾空白后与已有分类同名。
+    DuplicateName,
+    // 去掉首尾空白后是保留的总览名称“全部”。
+    ReservedName,
+    // 分类编号已用尽。
+    CategoryIdExhausted,
+};
+
+enum class RenameCategoryStatus {
+    Ok,
+    NotFound,
+    // 系统分类“未分类”是内部归属，不能改名。
+    SystemCategory,
+    EmptyName,
+    DuplicateName,
+    // 去掉首尾空白后是保留的总览名称“全部”。
+    ReservedName,
+};
+
+enum class DeleteCategoryStatus {
+    Ok,
+    NotFound,
+    SystemCategory,
+    // 目标分类不存在。
+    TargetNotFound,
+    // 目标分类与源分类相同。
+    TargetIsSource,
+};
+
+enum class ChangeCategoryStatus {
+    Ok,
+    BookNotFound,
+    CategoryNotFound,
+};
+
+// 每个分类的实时汇总。bookCount 为分类下书籍种数，copyCount 为这些书的
+// 馆藏总册数，borrowedCount 为其中当前未归还的册数，availableCount 为可借数。
+struct CategorySummary {
+    int categoryId = 0;
+    std::string name;
+    std::size_t bookCount = 0;
+    std::size_t copyCount = 0;
+    std::size_t borrowedCount = 0;
+    std::size_t availableCount = 0;
+};
+
+// 删除分类前展示的影响面；有书时必须先选择迁移目标。
+struct CategoryDeleteImpact {
+    bool exists = false;
+    bool isSystem = false;
+    std::size_t bookCount = 0;
+    std::size_t copyCount = 0;
+};
+
+// 全库总览（界面的“全部”）：从全部书籍、馆藏副本与当前未归还记录计算，
+// 包含暂未指定分类的书籍；它不是 Category，也不能用于归类。
+struct CatalogSummary {
+    std::size_t bookCount = 0;
+    std::size_t copyCount = 0;
+    std::size_t borrowedCount = 0;
+    std::size_t availableCount = 0;
+};
+
+// 每名读者最多同时持有的未归还册数；提示文字和业务判断都引用这一处，
+// 避免上限散落在多处产生不一致。
+inline constexpr std::size_t kMaxActiveLoans = 3;
+
+// 借书资格：存在逾期未还记录时冻结，未逾期但已借满时也不能继续借。
+enum class BorrowEligibilityStatus {
+    Ok,
+    ReaderNotFound,
+    InvalidDate,
+    HasOverdue,
+    LimitReached,
+};
+
+struct BorrowEligibility {
+    std::size_t activeCount = 0;   // 当前未归还册数
+    std::size_t overdueCount = 0;  // 其中已逾期的册数
+    bool canBorrow = false;        // 当前能否继续借书
+    BorrowEligibilityStatus status = BorrowEligibilityStatus::ReaderNotFound;
+};
+
+// 某本书的馆藏数量汇总：由现有馆藏副本与借阅记录实时计算，
+// 不保存额外字段，也不受某个读者是否被冻结或借满的影响。
+struct CopyAvailability {
+    std::size_t total = 0;      // 该书全部馆藏副本数
+    std::size_t borrowed = 0;   // 其中当前有未归还借阅记录的册数
+    std::size_t available = 0;  // 总册数 - 已借出册数
+};
+
+// 借阅记录在指定“今天”下的展示状态：已归还、未归还、未归还且逾期。
+enum class LoanDisplayState {
+    Returned,
+    Active,
+    Overdue,
 };
 
 enum class BorrowLoanStatus {
@@ -33,11 +156,17 @@ enum class BorrowLoanStatus {
     ReaderNotFound,
     CopyNotFound,
     AlreadyBorrowed,
+    // 读者有逾期未还记录，处于冻结状态。
+    HasOverdue,
+    // 读者未逾期，但未归还册数已经达到上限。
+    LimitReached,
     // 借出日期加 30 天后的应还日期超出 0001-01-01～9999-12-31。
     DueDateOutOfRange,
     // 借出日期早于该册已有记录中最近的归还日期（借阅时间会重叠）。
     BorrowedBeforePreviousReturn,
     InvalidDate,
+    // 借阅编号已用尽。
+    LoanIdExhausted,
 };
 
 enum class ReturnLoanStatus {
@@ -48,14 +177,47 @@ enum class ReturnLoanStatus {
     InvalidDate,
 };
 
-// 馆藏管理：书籍目录 + 各书籍下的馆藏副本 + 借阅记录，只使用内存容器。
-// 馆藏的“可借／已借出”状态不单独存储，每次都从未归还的借阅记录计算出来。
+// 持久化层使用的完整快照。加载时先把它校验通过，再整体替换内存内容；
+// 不让普通调用方拿到可随意修改的业务容器引用。
+// legacyV1 仅由存储层读取旧版 library-data 1 文件时置真：此时快照里没有
+// 分类，恢复时按规则初始化系统与预设分类，全部旧书归入“未分类”。
+struct LibrarySnapshot {
+    std::vector<Book> books;
+    std::vector<BookCopy> copies;
+    std::vector<Reader> readers;
+    std::vector<Loan> loans;
+    std::vector<Category> categories;
+    bool legacyV1 = false;
+};
+
+// 馆藏管理：书籍目录 + 各书籍下的馆藏副本 + 借阅记录 + 分类，只使用内存容器。
+// 馆藏的“可借／已借出”状态不单独存储，每次都从未归还的借阅记录计算出来；
+// 分类的数量汇总同样实时计算，不写入数据文件。
 class Library {
 public:
-    // 添加一种书籍；成功时通过 outBookId 返回生成的书籍编号。
+    // 新库默认带有系统分类“未分类”和五个普通预设分类。
+    Library();
+
+    // 用完整快照整体恢复数据：先校验编号、唯一性、关联、日期与借阅规则，
+    // 全部通过后才替换当前内容，并把各类编号恢复为“最大已存在编号加 1”。
+    // 最大编号已到 kMaxId 时仍允许加载，只是该类编号用尽；失败时不修改
+    // 当前对象，error 返回可定位到记录类型或编号的原因。
+    // 书籍 ISBN 在恢复时按与新增相同的规则去掉首尾空白（普通空格与 U+3000），
+    // 去重与保存都使用规范化后的值。
+    bool restoreFromSnapshot(const LibrarySnapshot& snapshot, std::string& error);
+
+    // 添加一种书籍（默认归入“未分类”）；成功时通过 outBookId 返回生成的书籍编号。
     AddBookStatus addBook(const std::string& title,
                           const std::string& author,
                           const std::string& isbn,
+                          int* outBookId = nullptr);
+
+    // 添加一种书籍并指定分类；分类不存在时返回 CategoryNotFound，
+    // 不新增书籍、不消耗书籍编号。
+    AddBookStatus addBook(const std::string& title,
+                          const std::string& author,
+                          const std::string& isbn,
+                          int categoryId,
                           int* outBookId = nullptr);
 
     // 为已有书籍增加一册馆藏；成功时通过 outCopyId 返回生成的馆藏编号。
@@ -66,14 +228,47 @@ public:
     AddReaderStatus addReader(const std::string& name,
                               int* outReaderId = nullptr);
 
+    // 分类管理。名称去首尾空白（普通空格与 U+3000）后必须非空；
+    // 裁剪后同名拒绝，不额外做大小写或 Unicode 归一化。
+    AddCategoryStatus addCategory(const std::string& name,
+                                  int* outCategoryId = nullptr);
+    RenameCategoryStatus renameCategory(int categoryId,
+                                        const std::string& name);
+    CategoryDeleteImpact categoryDeleteImpact(int categoryId) const;
+    // 删除普通分类：空分类忽略 targetCategoryId；有书时必须把全部书籍
+    // 整体迁移到 targetCategoryId（可为“未分类”），不删除任何书籍或记录。
+    DeleteCategoryStatus deleteCategory(int categoryId, int targetCategoryId);
+    // 更换某本书的分类；书籍、馆藏、读者、借阅记录的编号与数据均不变。
+    ChangeCategoryStatus changeBookCategory(int bookId, int categoryId);
+
     // 借书：日期由调用方传入（便于以后验证逾期规则），应还日期由
     // 借出日期加 30 个日历日自动计算，计算后必须仍落在有效范围内；
     // 同一册再次借出时，借出日期不得早于该册最近一次归还日期（同一天允许）。
-    // 失败时不新增记录、不消耗借阅编号。
+    // 读者有逾期记录时返回 HasOverdue（优先于上限），否则未还满
+    // kMaxActiveLoans 册时才允许借出。失败时不新增记录、不消耗借阅编号。
     BorrowLoanStatus borrowBook(int readerId,
                                 int copyId,
                                 const date_util::Date& borrowedOn,
                                 int* outLoanId = nullptr);
+
+    // 借书资格查询：以 today 为判断当前日期，返回在借册数、逾期册数、
+    // 能否继续借以及受限原因。读者不存在或日期非法时不做默认放行。
+    BorrowEligibility borrowEligibility(int readerId,
+                                        const date_util::Date& today) const;
+
+    // 某读者当前（指定日期下）未归还的册数与其中已逾期的册数。
+    std::size_t activeLoanCount(int readerId) const noexcept;
+    std::size_t overdueLoanCount(int readerId,
+                                 const date_util::Date& today) const noexcept;
+
+    // 单条借阅记录在 today 下是否逾期：未归还且 today 严格晚于应还日期，
+    // 应还当天不算逾期。
+    bool isLoanOverdue(const Loan& loan,
+                       const date_util::Date& today) const noexcept;
+
+    // 单条借阅记录的展示状态，供菜单和验证程序使用同一判断。
+    LoanDisplayState loanDisplayState(const Loan& loan,
+                                      const date_util::Date& today) const noexcept;
 
     // 还书：只允许归还尚未归还的记录；归还日期不得早于借出日期。
     // 失败时不修改原记录。
@@ -83,11 +278,15 @@ public:
     const std::vector<BookCopy>& copies() const noexcept { return copies_; }
     const std::vector<Reader>& readers() const noexcept { return readers_; }
     const std::vector<Loan>& loans() const noexcept { return loans_; }
+    const std::vector<Category>& categories() const noexcept {
+        return categories_;
+    }
 
     const Book* findBook(int bookId) const noexcept;
     const BookCopy* findCopy(int copyId) const noexcept;
     const Reader* findReader(int readerId) const noexcept;
     const Loan* findLoan(int loanId) const noexcept;
+    const Category* findCategory(int categoryId) const noexcept;
 
     // 该册馆藏是否存在尚未归还的借阅记录。
     bool isCopyOnLoan(int copyId) const noexcept;
@@ -104,19 +303,47 @@ public:
     // 按作者姓名关键词（忽略 ASCII 大小写）搜索。
     std::vector<Book> searchByAuthor(const std::string& keyword) const;
 
+    // 借书栏目的浏览与筛选（只读）。scopeCategoryId 为 0 表示“全部”，
+    // 包含已分类与暂未指定分类的所有书籍；为普通分类编号时只返回该分类
+    // 下的书籍。系统内部归属不作为可选范围对外提供，但底层仍可传入 1 过滤。
+    std::vector<Book> booksInScope(int scopeCategoryId) const;
+    // 在指定范围内按书名/作者关键词搜索；关键词去首尾空白并忽略 ASCII
+    // 大小写，空白关键词返回空结果。搜索不改变任何记录。
+    std::vector<Book> searchByTitleInScope(int scopeCategoryId,
+                                           const std::string& keyword) const;
+    std::vector<Book> searchByAuthorInScope(int scopeCategoryId,
+                                            const std::string& keyword) const;
+
     // 某本书下的所有馆藏副本。
     std::vector<BookCopy> copiesOf(int bookId) const;
 
     // 某本书的馆藏总册数。
     std::size_t copyCountOf(int bookId) const;
 
+    // 某本书的馆藏数量汇总（总数/已借出/可借）。只统计当前未归还的
+    // 借阅记录：历史已归还记录、失败借阅尝试都不计入。
+    CopyAvailability copyAvailabilityOf(int bookId) const;
+
+    // 全部分类的数量汇总，按分类编号升序；包括空分类与系统内部归属。
+    std::vector<CategorySummary> categorySummaries() const;
+
+    // 全库总览（“全部”）：所有书籍与馆藏，包括暂未指定分类的书。
+    CatalogSummary catalogSummary() const;
+
 private:
     std::vector<Book> books_;
     std::vector<BookCopy> copies_;
     std::vector<Reader> readers_;
     std::vector<Loan> loans_;
-    int nextBookId_ = 1;
-    int nextCopyId_ = 1;
-    int nextReaderId_ = 1;
-    int nextLoanId_ = 1;
+    std::vector<Category> categories_;
+    // 下一个待分配编号。用 64 位保存：超过 kMaxId 表示该类编号已经用尽，
+    // 这样“最大编号恰为 int 上限的合法数据”可以加载，只是不能再新增。
+    long long nextBookId_ = 1;
+    long long nextCopyId_ = 1;
+    long long nextReaderId_ = 1;
+    long long nextLoanId_ = 1;
+    long long nextCategoryId_ = 7;  // 1 为系统分类，2～6 为预设分类
+
+    // 在空分类列表上建立系统分类与五个预设普通分类。
+    void initializeDefaultCategories();
 };
