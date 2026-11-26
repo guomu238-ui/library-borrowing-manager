@@ -1,5 +1,6 @@
 # CMake 构建输出
 /build/
+/图书借阅管理.exe
 /verify_build/build-*/
 
 # 早期环境与沙箱验证目录，仅在本地保留

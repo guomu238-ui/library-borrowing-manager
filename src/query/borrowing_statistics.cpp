@@ -32,6 +32,9 @@ BookBorrowRanking build_book_borrow_ranking(const Library& library,
     for (const BookCopy& copy : copies) {
         copyToBookId.emplace(copy.id, copy.bookId);
         ++availabilityByBook[copy.bookId].total;
+        if (copy.withdrawn) {
+            ++availabilityByBook[copy.bookId].withdrawn;
+        }
     }
 
     // 一次遍历借阅记录：同时计算当前已借出册数与范围内借阅次数（每条 Loan 计一次）。
@@ -71,9 +74,11 @@ BookBorrowRanking build_book_borrow_ranking(const Library& library,
         const auto availIt = availabilityByBook.find(book.id);
         if (availIt != availabilityByBook.end()) {
             item.availability = availIt->second;
+            const std::size_t unavailable =
+                item.availability.borrowed + item.availability.withdrawn;
             item.availability.available =
-                item.availability.total >= item.availability.borrowed
-                    ? item.availability.total - item.availability.borrowed
+                item.availability.total >= unavailable
+                    ? item.availability.total - unavailable
                     : 0;
         }
         ranking.items.push_back(std::move(item));

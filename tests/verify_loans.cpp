@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "model/library.h"
+#include "util/contact.h"
 #include "util/date.h"
 
 namespace {
@@ -97,13 +98,13 @@ void checkLoans() {
     int reader1 = 0;
     int reader2 = 0;
     int reader3 = 0;
-    check(library.addReader("张三", &reader1) == AddReaderStatus::Ok &&
+    check(library.addReader("张三", "13800000000", "", &reader1) == AddReaderStatus::Ok &&
               reader1 == 1,
           "登记读者 张三");
-    check(library.addReader("李四", &reader2) == AddReaderStatus::Ok &&
+    check(library.addReader("李四", "13800000000", "", &reader2) == AddReaderStatus::Ok &&
               reader2 == 2,
           "登记读者 李四");
-    check(library.addReader("王五", &reader3) == AddReaderStatus::Ok &&
+    check(library.addReader("王五", "13800000000", "", &reader3) == AddReaderStatus::Ok &&
               reader3 == 3,
           "登记读者 王五");
 
@@ -217,9 +218,9 @@ void checkDueRangeAndOverlap() {
           "时间边界场景登记馆藏 1");
     check(library.addCopy(bookId, &copy2) == AddCopyStatus::Ok,
           "时间边界场景登记馆藏 2");
-    check(library.addReader("张三", &reader1) == AddReaderStatus::Ok,
+    check(library.addReader("张三", "13800000000", "", &reader1) == AddReaderStatus::Ok,
           "时间边界场景登记读者 张三");
-    check(library.addReader("李四", &reader2) == AddReaderStatus::Ok,
+    check(library.addReader("李四", "13800000000", "", &reader2) == AddReaderStatus::Ok,
           "时间边界场景登记读者 李四");
 
     // 应还日期上限：9999-12-01 借出，应还 9999-12-31，仍在有效范围内。
@@ -265,9 +266,9 @@ void checkDueRangeAndOverlap() {
           "重叠场景登记书籍");
     check(history.addCopy(bid, &cid) == AddCopyStatus::Ok,
           "重叠场景登记馆藏");
-    check(history.addReader("甲", &rid1) == AddReaderStatus::Ok,
+    check(history.addReader("甲", "13800000000", "", &rid1) == AddReaderStatus::Ok,
           "重叠场景登记读者 甲");
-    check(history.addReader("乙", &rid2) == AddReaderStatus::Ok,
+    check(history.addReader("乙", "13800000000", "", &rid2) == AddReaderStatus::Ok,
           "重叠场景登记读者 乙");
 
     int h1 = 0;
@@ -328,8 +329,8 @@ void checkBorrowLimits() {
               lib.addCopy(bid, &c3) == AddCopyStatus::Ok &&
               lib.addCopy(bid, &c4) == AddCopyStatus::Ok,
           "上限场景登记四册馆藏");
-    check(lib.addReader("甲", &r1) == AddReaderStatus::Ok &&
-              lib.addReader("乙", &r2) == AddReaderStatus::Ok,
+    check(lib.addReader("甲", "13800000000", "", &r1) == AddReaderStatus::Ok &&
+              lib.addReader("乙", "13800000000", "", &r2) == AddReaderStatus::Ok,
           "上限场景登记两名读者");
 
     int l1 = 0;
@@ -398,7 +399,7 @@ void checkBorrowLimits() {
               boundary.addCopy(bbid, &bc2) == AddCopyStatus::Ok &&
               boundary.addCopy(bbid, &bc3) == AddCopyStatus::Ok,
           "逾期边界登记三册馆藏");
-    check(boundary.addReader("丙", &br) == AddReaderStatus::Ok,
+    check(boundary.addReader("丙", "13800000000", "", &br) == AddReaderStatus::Ok,
           "逾期边界登记读者");
 
     int bl1 = 0;
@@ -420,11 +421,12 @@ void checkBorrowLimits() {
 
     eligibility = boundary.borrowEligibility(br, makeDate(2026, 3, 3));
     check(eligibility.overdueCount == 1 &&
-              eligibility.status == BorrowEligibilityStatus::HasOverdue &&
+              eligibility.status ==
+                  BorrowEligibilityStatus::HasOverdueAndUnpaidFine &&
               !eligibility.canBorrow,
           "次日起逾期冻结");
     check(boundary.borrowBook(br, bc3, makeDate(2026, 3, 3)) ==
-              BorrowLoanStatus::HasOverdue,
+              BorrowLoanStatus::HasOverdueAndUnpaidFine,
           "冻结后借新书被拒");
     check(boundary.loans().size() == 2 && !boundary.isCopyOnLoan(bc3),
           "冻结拒绝不新增记录、不占馆藏");
@@ -443,7 +445,7 @@ void checkBorrowLimits() {
               partial.addCopy(pbid, &pc2) == AddCopyStatus::Ok &&
               partial.addCopy(pbid, &pc3) == AddCopyStatus::Ok,
           "部分归还登记三册馆藏");
-    check(partial.addReader("丁", &pr) == AddReaderStatus::Ok,
+    check(partial.addReader("丁", "13800000000", "", &pr) == AddReaderStatus::Ok,
           "部分归还登记读者");
 
     int pl1 = 0;
@@ -461,7 +463,8 @@ void checkBorrowLimits() {
 
     eligibility = partial.borrowEligibility(pr, makeDate(2026, 2, 10));
     check(eligibility.activeCount == 3 && eligibility.overdueCount == 2 &&
-              eligibility.status == BorrowEligibilityStatus::HasOverdue,
+              eligibility.status ==
+                  BorrowEligibilityStatus::HasOverdueAndUnpaidFine,
           "在借 3 册其中 2 册逾期");
 
     check(partial.returnBook(3, makeDate(2026, 2, 10)) ==
@@ -469,7 +472,8 @@ void checkBorrowLimits() {
           "逾期期间可以归还未逾期书");
     eligibility = partial.borrowEligibility(pr, makeDate(2026, 2, 10));
     check(eligibility.overdueCount == 2 &&
-              eligibility.status == BorrowEligibilityStatus::HasOverdue,
+              eligibility.status ==
+                  BorrowEligibilityStatus::HasOverdueAndUnpaidFine,
           "归还未逾期书不能解冻");
 
     check(partial.returnBook(1, makeDate(2026, 2, 10)) ==
@@ -477,17 +481,24 @@ void checkBorrowLimits() {
           "归还第一册逾期书");
     eligibility = partial.borrowEligibility(pr, makeDate(2026, 2, 10));
     check(eligibility.overdueCount == 1 &&
-              eligibility.status == BorrowEligibilityStatus::HasOverdue,
+              eligibility.status ==
+                  BorrowEligibilityStatus::HasOverdueAndUnpaidFine,
           "只还一册逾期书仍冻结");
 
     check(partial.returnBook(2, makeDate(2026, 2, 10)) ==
               ReturnLoanStatus::Ok,
           "归还第二册逾期书");
+    check(partial.borrowEligibility(pr, makeDate(2026, 2, 10)).status ==
+              BorrowEligibilityStatus::HasUnpaidFine,
+          "归还全部逾期书后仍有欠费时保持不可借");
+    check(partial.settleAllReaderFines(pr, makeDate(2026, 2, 10)) ==
+              SettleFinesStatus::Ok,
+          "结清全部逾期费用");
     eligibility = partial.borrowEligibility(pr, makeDate(2026, 2, 10));
     check(eligibility.activeCount == 0 && eligibility.overdueCount == 0 &&
               eligibility.status == BorrowEligibilityStatus::Ok &&
               eligibility.canBorrow,
-          "归还全部逾期书后解冻");
+          "归还全部逾期书并结清费用后解冻");
     check(partial.findLoan(1)->returnedOn.has_value() &&
               partial.findLoan(2)->returnedOn.has_value(),
           "已归还的逾期历史仍保留");
@@ -506,7 +517,7 @@ void checkBorrowLimits() {
               thaw2.addCopy(t2bid, &t2c2) == AddCopyStatus::Ok &&
               thaw2.addCopy(t2bid, &t2c3) == AddCopyStatus::Ok,
           "解冻场景二登记三册馆藏");
-    check(thaw2.addReader("己", &t2r) == AddReaderStatus::Ok,
+    check(thaw2.addReader("己", "13800000000", "", &t2r) == AddReaderStatus::Ok,
           "解冻场景二登记读者");
     int tl1 = 0;
     int tl2 = 0;
@@ -528,19 +539,26 @@ void checkBorrowLimits() {
           "解冻场景二：还一册逾期书");
     eligibility = thaw2.borrowEligibility(t2r, makeDate(2026, 2, 10));
     check(eligibility.activeCount == 2 && eligibility.overdueCount == 1 &&
-              eligibility.status == BorrowEligibilityStatus::HasOverdue,
+              eligibility.status ==
+                  BorrowEligibilityStatus::HasOverdueAndUnpaidFine,
           "解冻场景二：仍冻结");
     check(thaw2.borrowBook(t2r, t2c1, makeDate(2026, 2, 10)) ==
-              BorrowLoanStatus::HasOverdue,
+              BorrowLoanStatus::HasOverdueAndUnpaidFine,
           "解冻场景二：冻结期间借书被拒");
     check(thaw2.loans().size() == 3, "解冻场景二：拒绝不新增记录");
 
     check(thaw2.returnBook(2, makeDate(2026, 2, 10)) == ReturnLoanStatus::Ok,
           "解冻场景二：还清第二册逾期书");
+    check(thaw2.borrowEligibility(t2r, makeDate(2026, 2, 10)).status ==
+              BorrowEligibilityStatus::HasUnpaidFine,
+          "解冻场景二：还清逾期但未缴费仍拦截借书");
+    check(thaw2.settleAllReaderFines(t2r, makeDate(2026, 2, 10)) ==
+              SettleFinesStatus::Ok,
+          "解冻场景二：结清全部费用");
     eligibility = thaw2.borrowEligibility(t2r, makeDate(2026, 2, 10));
     check(eligibility.activeCount == 1 && eligibility.overdueCount == 0 &&
               eligibility.canBorrow,
-          "解冻场景二：在借 1、逾期 0，可继续借");
+          "解冻场景二：在借 1、逾期 0 且无欠费，可继续借");
     int tl4 = 0;
     check(thaw2.borrowBook(t2r, t2c1, makeDate(2026, 2, 10), &tl4) ==
                   BorrowLoanStatus::Ok &&
@@ -564,8 +582,8 @@ void checkBorrowLimits() {
               priority.addCopy(pbid2, &pb3) == AddCopyStatus::Ok &&
               priority.addCopy(pbid2, &pb4) == AddCopyStatus::Ok,
           "优先级场景登记四册馆藏");
-    check(priority.addReader("庚", &pa) == AddReaderStatus::Ok &&
-              priority.addReader("辛", &pb) == AddReaderStatus::Ok,
+    check(priority.addReader("庚", "13800000000", "", &pa) == AddReaderStatus::Ok &&
+              priority.addReader("辛", "13800000000", "", &pb) == AddReaderStatus::Ok,
           "优先级场景登记两名读者");
     check(priority.borrowBook(pa, pb1, makeDate(2026, 1, 1), nullptr) ==
               BorrowLoanStatus::Ok &&
@@ -575,12 +593,13 @@ void checkBorrowLimits() {
                   BorrowLoanStatus::Ok,
           "优先级场景：借满三册且全部逾期");
     eligibility = priority.borrowEligibility(pa, makeDate(2026, 2, 10));
-    check(eligibility.status == BorrowEligibilityStatus::HasOverdue &&
+    check(eligibility.status ==
+                  BorrowEligibilityStatus::HasOverdueAndUnpaidFine &&
               eligibility.overdueCount == 3,
-          "逾期优先于上限");
+          "逾期与欠费优先于上限");
     check(priority.borrowBook(pa, pb4, makeDate(2026, 2, 10)) ==
-              BorrowLoanStatus::HasOverdue,
-          "同时逾期与借满时提示逾期原因");
+              BorrowLoanStatus::HasOverdueAndUnpaidFine,
+          "同时逾期与借满时提示逾期/欠费原因");
     check(priority.borrowBook(pb, pb4, makeDate(2026, 2, 10), nullptr) ==
               BorrowLoanStatus::Ok,
           "其他读者不受逾期读者影响");
@@ -595,7 +614,7 @@ void checkBorrowLimits() {
               !eligibility.canBorrow,
           "资格查询：非法日期");
     int noRecordReader = 0;
-    check(priority.addReader("壬", &noRecordReader) == AddReaderStatus::Ok,
+    check(priority.addReader("壬", "13800000000", "", &noRecordReader) == AddReaderStatus::Ok,
           "资格查询：登记无记录读者");
     eligibility =
         priority.borrowEligibility(noRecordReader, makeDate(2026, 2, 10));
@@ -657,8 +676,8 @@ void checkAvailability() {
 
     int reader1 = 0;
     int reader2 = 0;
-    library.addReader("张三", &reader1);
-    library.addReader("李四", &reader2);
+    library.addReader("张三", "13800000000", "", &reader1);
+    library.addReader("李四", "13800000000", "", &reader2);
 
     int loan1 = 0;
     int loan2 = 0;
@@ -729,7 +748,7 @@ void checkAvailability() {
     library.addCopy(frozenBook, &frozenCopy1);
     library.addCopy(frozenBook, &frozenCopy2);
     check(library.borrowBook(reader1, frozenCopy1, makeDate(2026, 1, 20)) ==
-              BorrowLoanStatus::HasOverdue,
+              BorrowLoanStatus::HasOverdueAndUnpaidFine,
           "数量汇总：冻结读者借书被拒");
     const CopyAvailability frozenAvailability =
         library.copyAvailabilityOf(frozenBook);
@@ -776,7 +795,7 @@ void checkCatalogSummary() {
     library.addCopy(uncategorizedLoanBook, &uncategorizedCopy);
 
     int readerId = 0;
-    library.addReader("王五", &readerId);
+    library.addReader("王五", "13800000000", "", &readerId);
     check(library.borrowBook(readerId, copy1, makeDate(2026, 1, 5)) ==
               BorrowLoanStatus::Ok,
           "全部总览：已归类书籍借出一册");
@@ -883,7 +902,7 @@ void checkBorrowBrowsing() {
           "借书浏览：无结果时返回空");
 
     int readerId = 0;
-    library.addReader("浏览读者", &readerId);
+    library.addReader("浏览读者", "13800000000", "", &readerId);
     library.borrowBook(readerId, literatureCopy, makeDate(2026, 2, 1));
     const std::size_t loansBefore = library.loans().size();
     library.booksInScope(0);
@@ -943,7 +962,7 @@ void checkCopyMetadata() {
 
     int readerId = 0;
     int loanId = 0;
-    library.addReader("借阅者", &readerId);
+    library.addReader("借阅者", "13800000000", "", &readerId);
     check(library.borrowBook(readerId, copyId, makeDate(2026, 3, 1), &loanId) ==
               BorrowLoanStatus::Ok,
           "馆藏元数据：准备已借出馆藏");
@@ -968,7 +987,7 @@ void checkRenewals() {
     library.addCopy(bookId, &copyA);
     library.addCopy(bookId, &copyB);
     int readerId = 0;
-    library.addReader("续借读者", &readerId);
+    library.addReader("续借读者", "13800000000", "", &readerId);
 
     // 借出 2026-01-10 -> 初始应还 2026-02-09（剩余 15 天窗口从 2026-01-25 开放）
     int loanId = 0;
@@ -1007,7 +1026,7 @@ void checkRenewals() {
     check(library.renewalEligibility(loanId, makeDate(2026, 2, 9)).eligible,
           "续借窗口：剩余 0 天（应还当天）允许");
     check(library.renewalEligibility(loanId, makeDate(2026, 2, 10)).status ==
-              RenewalEligibilityStatus::ReaderHasOverdue,
+              RenewalEligibilityStatus::ReaderHasOverdueAndUnpaidFine,
           "续借窗口：剩余 -1 天（次日逾期）拒绝");
 
     // 第一次在剩余 15 天（2026-01-25）续借成功 -> 新应还 2026-03-11
@@ -1092,7 +1111,7 @@ void checkRenewals() {
     check(library.renewalEligibility(loanB, makeDate(2026, 3, 7)).eligible,
           "续借：应还当天允许续借");
     check(library.renewalEligibility(loanB, makeDate(2026, 3, 8)).status ==
-              RenewalEligibilityStatus::ReaderHasOverdue,
+              RenewalEligibilityStatus::ReaderHasOverdueAndUnpaidFine,
           "续借：应还次日起读者逾期，拒绝续借");
     library.returnBook(loanB, makeDate(2026, 3, 5));
     check(library.renewalEligibility(loanB, makeDate(2026, 3, 5)).status ==
@@ -1126,7 +1145,7 @@ void checkRenewals() {
     int freezeCopy = 0;
     freezeLib.addCopy(freezeBook, &freezeCopy);
     int freezeReader = 0;
-    freezeLib.addReader("续借冻结读者", &freezeReader);
+    freezeLib.addReader("续借冻结读者", "13800000000", "", &freezeReader);
     int freezeLoan = 0;
     freezeLib.borrowBook(freezeReader, freezeCopy, makeDate(2026, 3, 1), &freezeLoan);
     // 初始应还 2026-03-31 -> 2026-03-20（剩 11 天）续借1 -> 2026-04-30
@@ -1147,14 +1166,20 @@ void checkRenewals() {
               BorrowEligibilityStatus::Ok,
           "续借冻结：最终应还当天不冻结");
     check(freezeLib.borrowEligibility(freezeReader, makeDate(2026, 5, 31)).status ==
-              BorrowEligibilityStatus::HasOverdue,
-          "续借冻结：最终应还次日起冻结");
+              BorrowEligibilityStatus::HasOverdueAndUnpaidFine,
+          "续借冻结：最终应还次日起冻结并产生欠费");
     check(freezeLib.returnBook(freezeLoan, makeDate(2026, 5, 31)) ==
               ReturnLoanStatus::Ok,
           "续借冻结：逾期后归还成功");
     check(freezeLib.borrowEligibility(freezeReader, makeDate(2026, 5, 31)).status ==
+              BorrowEligibilityStatus::HasUnpaidFine,
+          "续借冻结：归还后仍欠费时限制借阅");
+    check(freezeLib.settleAllReaderFines(freezeReader, makeDate(2026, 5, 31)) ==
+              SettleFinesStatus::Ok,
+          "续借冻结：结清欠费");
+    check(freezeLib.borrowEligibility(freezeReader, makeDate(2026, 5, 31)).status ==
               BorrowEligibilityStatus::Ok,
-          "续借冻结：归还后解除冻结");
+          "续借冻结：归还且结清后解除冻结");
 
     Library partialLib;
     int partialBook = 0;
@@ -1166,7 +1191,7 @@ void checkRenewals() {
     partialLib.addCopy(partialBook, &pc2);
     partialLib.addCopy(partialBook, &pc3);
     int partialReader = 0;
-    partialLib.addReader("多册逾期读者", &partialReader);
+    partialLib.addReader("多册逾期读者", "13800000000", "", &partialReader);
     int pl1 = 0;
     int pl2 = 0;
     int pl3 = 0;
@@ -1175,15 +1200,21 @@ void checkRenewals() {
     // pl3 借出 2026-01-20 -> 应还 2026-02-19，在 2026-02-10 时剩余 9 天（在窗口内）
     partialLib.borrowBook(partialReader, pc3, makeDate(2026, 1, 20), &pl3);
     check(partialLib.renewalEligibility(pl3, makeDate(2026, 2, 10)).status ==
-              RenewalEligibilityStatus::ReaderHasOverdue,
+              RenewalEligibilityStatus::ReaderHasOverdueAndUnpaidFine,
           "续借逾期：两册逾期时拒绝续借未逾期记录");
     partialLib.returnBook(pl1, makeDate(2026, 2, 10));
     check(partialLib.renewalEligibility(pl3, makeDate(2026, 2, 10)).status ==
-              RenewalEligibilityStatus::ReaderHasOverdue,
+              RenewalEligibilityStatus::ReaderHasOverdueAndUnpaidFine,
           "续借逾期：还一册仍有逾期时继续拒绝");
     partialLib.returnBook(pl2, makeDate(2026, 2, 10));
+    check(partialLib.renewalEligibility(pl3, makeDate(2026, 2, 10)).status ==
+              RenewalEligibilityStatus::ReaderHasUnpaidFine,
+          "续借逾期：还清但仍欠费时拒绝续借");
+    check(partialLib.settleAllReaderFines(partialReader, makeDate(2026, 2, 10)) ==
+              SettleFinesStatus::Ok,
+          "续借逾期：结清费用");
     check(partialLib.renewalEligibility(pl3, makeDate(2026, 2, 10)).eligible,
-          "续借逾期：全部还清且在窗口内可续借");
+          "续借逾期：全部还清、结清费用且在窗口内可续借");
 
     Library dateLibrary;
     int dateBook = 0;
@@ -1191,7 +1222,7 @@ void checkRenewals() {
     int dateCopy = 0;
     dateLibrary.addCopy(dateBook, &dateCopy);
     int dateReader = 0;
-    dateLibrary.addReader("日期读者", &dateReader);
+    dateLibrary.addReader("日期读者", "13800000000", "", &dateReader);
     int dateLoan = 0;
     dateLibrary.borrowBook(dateReader, dateCopy, makeDate(2026, 3, 1), &dateLoan);
     check(dateLibrary.renewLoan(dateLoan, makeDate(2026, 2, 30)) ==
@@ -1209,7 +1240,7 @@ void checkRenewals() {
               RenewalEligibilityStatus::LoanNotFound,
           "续借：不存在记录拒绝");
     int otherReader = 0;
-    dateLibrary.addReader("他人", &otherReader);
+    dateLibrary.addReader("他人", "13800000000", "", &otherReader);
     check(dateLibrary.renewalEligibility(dateLoan, makeDate(2026, 3, 20))
                   .eligible,
           "续借：记录本人窗口内可续借");
@@ -1220,7 +1251,7 @@ void checkRenewals() {
     int rc = 0;
     returnLib.addCopy(rb, &rc);
     int rd = 0;
-    returnLib.addReader("归还读者", &rd);
+    returnLib.addReader("归还读者", "13800000000", "", &rd);
     int rl = 0;
     returnLib.borrowBook(rd, rc, makeDate(2026, 1, 1), &rl);
     // 2026-01-31 应还，2026-01-20 剩 11 天在窗口内
@@ -1244,7 +1275,7 @@ void checkRenewals() {
     limitLib.addCopy(lb, &l2);
     limitLib.addCopy(lb, &l3);
     int lr = 0;
-    limitLib.addReader("上限读者", &lr);
+    limitLib.addReader("上限读者", "13800000000", "", &lr);
     int la = 0;
     int lb2 = 0;
     int lc2 = 0;
@@ -1266,7 +1297,7 @@ void checkRenewals() {
     int oc = 0;
     overflowLib.addCopy(ob, &oc);
     int oreader = 0;
-    overflowLib.addReader("边界读者", &oreader);
+    overflowLib.addReader("边界读者", "13800000000", "", &oreader);
     int oloan = 0;
     overflowLib.borrowBook(oreader, oc, makeDate(9999, 12, 1), &oloan);
     check(overflowLib.renewalEligibility(oloan, makeDate(9999, 12, 20)).status ==
@@ -1286,13 +1317,13 @@ void checkReaderSearchAndReturnLookup() {
     int readerLi = 0;
     int readerZhangWei = 0;
     int readerAlice = 0;
-    check(library.addReader("张三", &readerZhang) == AddReaderStatus::Ok,
+    check(library.addReader("张三", "13800000000", "", &readerZhang) == AddReaderStatus::Ok,
           "读者搜索：登记张三");
-    check(library.addReader("李四", &readerLi) == AddReaderStatus::Ok,
+    check(library.addReader("李四", "13800000000", "", &readerLi) == AddReaderStatus::Ok,
           "读者搜索：登记李四");
-    check(library.addReader("张伟", &readerZhangWei) == AddReaderStatus::Ok,
+    check(library.addReader("张伟", "13800000000", "", &readerZhangWei) == AddReaderStatus::Ok,
           "读者搜索：登记张伟");
-    check(library.addReader("Alice", &readerAlice) == AddReaderStatus::Ok,
+    check(library.addReader("Alice", "13800000000", "", &readerAlice) == AddReaderStatus::Ok,
           "读者搜索：登记 Alice");
 
     const std::vector<Reader> zhang = library.searchReadersByName("张");
@@ -1314,7 +1345,7 @@ void checkReaderSearchAndReturnLookup() {
 
     // 姓名完全相同的两名读者都要返回，由界面按编号选择，不能自动合并。
     int readerZhang2 = 0;
-    check(library.addReader("张三", &readerZhang2) == AddReaderStatus::Ok,
+    check(library.addReader("张三", "13800000000", "", &readerZhang2) == AddReaderStatus::Ok,
           "读者搜索：登记同名张三");
     const std::vector<Reader> sameName = library.searchReadersByName("张三");
     check(sameName.size() == 2 && sameName[0].id == readerZhang &&
@@ -1383,9 +1414,9 @@ void checkActiveLoansOverview() {
     int r1 = 0;
     int r2 = 0;
     int r3 = 0;
-    library.addReader("张三", &r1);
-    library.addReader("张三", &r2);  // 同名不同编号
-    library.addReader("李四", &r3);
+    library.addReader("张三", "13800000000", "", &r1);
+    library.addReader("张三", "13800000000", "", &r2);  // 同名不同编号
+    library.addReader("李四", "13800000000", "", &r3);
 
     // 1) 已归还历史（不应计入总览）
     int returnedLoan = 0;
@@ -1457,7 +1488,7 @@ void checkActiveLoansOverview() {
     int lb = 0, lc = 0, lr = 0, ll = 0;
     leapLib.addBook("闰年书", "作者", "LEAP-1", &lb);
     leapLib.addCopy(lb, &lc);
-    leapLib.addReader("闰年读者", &lr);
+    leapLib.addReader("闰年读者", "13800000000", "", &lr);
     leapLib.borrowBook(lr, lc, makeDate(2024, 1, 30), &ll);  // 2024 闰年 +30天 = 2024-02-29
     const ActiveLoansOverview leapDay =
         leapLib.activeLoansOverview(makeDate(2024, 2, 29), false);
@@ -1468,6 +1499,274 @@ void checkActiveLoansOverview() {
               leapNext.items.size() == 1 && leapNext.items[0].overdue &&
               leapNext.items[0].daysDelta == 1,
           "总览：闰年 2024-02-29 当天应还、3 月 1 日逾期 1 天");
+}
+
+void checkReaderContacts() {
+    // 1. 纯校验辅助模块：手机号与邮箱边界（含保留大小写、不删除内部空格）
+    check(contact_util::validate("  13800138000 \t").kind ==
+              contact_util::ContactKind::MainlandMobile,
+          "校验模块：合法 11 位 1 开头大陆手机号通过");
+    check(contact_util::validate("　13800138000　").normalized == "13800138000",
+          "校验模块：首尾全角空格裁剪为 11 位手机号");
+    const std::vector<std::string> badPhones = {
+        "1380013800",        // 10 位
+        "138001380001",      // 12 位
+        "23800138000",       // 非 1 开头
+        "03800138000",       // 0 开头
+        "1380013800a",       // 含字母
+        "１３８００１３８０００",  // 全角数字
+        "　 138 0000 0001 　",     // 内部空格不得自动删除凑合法
+        "138-0013-8000",     // 连字符
+        "+8613800138000",    // +86 前缀
+        "010-12345678",      // 座机
+    };
+    for (const std::string& p : badPhones) {
+        check(contact_util::validate(p).kind ==
+                  contact_util::ContactKind::Invalid,
+              "校验模块：拒绝非法号码 " + p);
+    }
+
+    check(contact_util::validate("user@example.com").kind ==
+              contact_util::ContactKind::Email,
+          "校验模块：合法常规邮箱通过");
+    const contact_util::ContactValidation upperEmail =
+        contact_util::validate("　 User+Tag_1%ok@Sub-1.Example.COM 　");
+    check(upperEmail.kind == contact_util::ContactKind::Email &&
+              upperEmail.normalized == "User+Tag_1%ok@Sub-1.Example.COM",
+          "校验模块：合法复杂邮箱通过且保留内部大小写");
+    const std::vector<std::string> badEmails = {
+        "@example.com",
+        "user@",
+        "a@@b.com",
+        "user@example",
+        "user@.com",
+        "user@example..com",
+        "a b@example.com",
+        ".user@example.com",
+        "user.@example.com",
+        "u..ser@example.com",
+        "user@-example.com",
+        "user@example-.com",
+        "user@ex_ample.com",
+        "老王@example.com",
+    };
+    for (const std::string& e : badEmails) {
+        check(contact_util::validate(e).kind ==
+                  contact_util::ContactKind::Invalid,
+              "校验模块：拒绝非法邮箱 " + e);
+    }
+
+    // 2. 业务层 addReader 校验（手机号必填，邮箱选填）、裁剪与不消耗编号
+    Library library;
+    int badId = -1;
+    check(library.addReader("   ", "13800000001", "", &badId) ==
+                  AddReaderStatus::EmptyName &&
+              badId == -1,
+          "联系方式：空白姓名拒绝且不写回编号");
+    check(library.addReader("张三", "　  \t ", "", &badId) ==
+                  AddReaderStatus::EmptyPhone &&
+              badId == -1 && library.readers().empty(),
+          "联系方式：空白手机号（含全角空格）拒绝且不消耗编号");
+    check(library.addReader("张三", "138 0000 0001", "", &badId) ==
+                  AddReaderStatus::InvalidPhone &&
+              badId == -1 && library.readers().empty(),
+          "联系方式：含内部空格号码被业务层拒绝且不消耗编号");
+    check(library.addReader("张三", "+8613800000001", "", &badId) ==
+                  AddReaderStatus::InvalidPhone &&
+              badId == -1 && library.readers().empty(),
+          "联系方式：+86 号码被业务层拒绝且不消耗编号");
+    check(library.addReader("张三", "13800000001", "user@example", &badId) ==
+                  AddReaderStatus::InvalidEmail &&
+              badId == -1 && library.readers().empty(),
+          "联系方式：手机号合法但邮箱非法时整次拒绝且不消耗编号");
+
+    int r1 = 0;
+    int r2 = 0;
+    check(library.addReader(" 张三 ", "　 13800000001 　", "   　 ", &r1) ==
+                  AddReaderStatus::Ok &&
+              r1 == 1,
+          "联系方式：多次被拒未消耗编号；合法手机号+空白邮箱正常登记仍从 1 开始");
+    check(library.findReader(r1)->name == "张三" &&
+              library.findReader(r1)->phone == "13800000001" &&
+              library.findReader(r1)->email.empty() &&
+              library.findReader(r1)->legacyContact.empty(),
+          "联系方式：裁剪后手机号与空邮箱各自保存，新登记 legacyContact 为空");
+    check(library.addReader("张三", "13800000002", "　User+Tag@Sub.Example.COM ",
+                            &r2) == AddReaderStatus::Ok &&
+              r2 == 2 &&
+              library.findReader(r2)->phone == "13800000002" &&
+              library.findReader(r2)->email == "User+Tag@Sub.Example.COM",
+          "联系方式：允许同名读者且邮箱保留内部大小写");
+
+    // 3. 模拟旧版/既有资料兼容恢复：空手机号/仅邮箱/旧备注/内部带空格号码/坏邮箱均保留不拒绝，
+    // 非法非空 phone/email 在恢复快照时被拒绝。
+    LibrarySnapshot badPhoneSnap;
+    badPhoneSnap.legacyV1 = true;
+    badPhoneSnap.readers.push_back(Reader{1, "坏手机号", "138 0000 0001", "", ""});
+    Library badLib;
+    std::string badErr;
+    check(!badLib.restoreFromSnapshot(badPhoneSnap, badErr),
+          "联系方式：快照中非空非法手机号被拒绝");
+
+    LibrarySnapshot badEmailSnap;
+    badEmailSnap.legacyV1 = true;
+    badEmailSnap.readers.push_back(Reader{1, "坏邮箱", "", "bad@.com", ""});
+    check(!badLib.restoreFromSnapshot(badEmailSnap, badErr),
+          "联系方式：快照中非空非法邮箱被拒绝");
+
+    LibrarySnapshot legacy;
+    legacy.legacyV1 = true;
+    legacy.books.push_back(Book{1, "书A", "作者", "ISBN-C1"});
+    legacy.copies.push_back(BookCopy{1, 1});
+    legacy.copies.push_back(BookCopy{2, 1});
+    legacy.copies.push_back(BookCopy{3, 1});
+    legacy.copies.push_back(BookCopy{4, 1});
+    legacy.copies.push_back(BookCopy{5, 1});
+    legacy.copies.push_back(BookCopy{6, 1});
+    legacy.readers.push_back(Reader{1, "旧读者", "", "", ""});
+    legacy.readers.push_back(Reader{2, "旧读者", "", "old@example.com", ""});
+    legacy.readers.push_back(Reader{3, "按时读者", "13900000003", "", ""});
+    legacy.readers.push_back(
+        Reader{4, "老备注", "", "", "老王分机 123"});
+    legacy.readers.push_back(
+        Reader{5, "带空格号", "", "", "138 0000 0005"});
+    legacy.readers.push_back(Reader{6, "坏邮箱", "", "", "bad@.com"});
+    Library migrated;
+    std::string err;
+    check(migrated.restoreFromSnapshot(legacy, err),
+          "联系方式：空手机号与 legacyContact 旧资料快照可合法恢复：" + err);
+    check(migrated.findReader(1)->phone.empty() &&
+              migrated.findReader(2)->phone.empty() &&
+              migrated.findReader(2)->email == "old@example.com" &&
+              migrated.findReader(4)->legacyContact == "老王分机 123" &&
+              migrated.findReader(5)->legacyContact == "138 0000 0005" &&
+              migrated.findReader(6)->legacyContact == "bad@.com",
+          "联系方式：缺手机号及 legacyContact 原样保留，不自动清空或编造");
+    check(contact_util::formatReaderFields("", "", "") ==
+                  "手机号：手机号待补齐 | 邮箱：未填写" &&
+              contact_util::formatReaderFields("", "old@example.com", "") ==
+                  "手机号：手机号待补齐 | 邮箱：old@example.com" &&
+              contact_util::formatReaderFields("", "", "老王分机 123") ==
+                  "手机号：手机号待补齐 | 邮箱：未填写 | 旧联系资料：老王分机 "
+                  "123（旧联系资料，待核实）",
+          "联系方式：统一展示文本分别处理手机号待补齐、未填写邮箱与旧联系资料");
+
+    // 4. 补录/修改两字段校验与原子性
+    bool changed = true;
+    check(migrated.updateReaderContact(999, "13900000000", "", &changed) ==
+                  UpdateReaderContactStatus::NotFound &&
+              !changed,
+          "联系方式：不存在读者返回 NotFound");
+    check(migrated.updateReaderContact(3, "　 ", "", &changed) ==
+                  UpdateReaderContactStatus::CannotClearPhone &&
+              !changed && migrated.findReader(3)->phone == "13900000003",
+          "联系方式：已有手机号的读者不允许清空手机号且原值不变");
+    check(migrated.updateReaderContact(4, "13800000004", "bad@.com", &changed) ==
+                  UpdateReaderContactStatus::InvalidEmail &&
+              !changed && migrated.findReader(4)->phone.empty() &&
+              migrated.findReader(4)->legacyContact == "老王分机 123",
+          "联系方式：手机号合法但邮箱非法时整次拒绝，不发生部分更新");
+    check(migrated.updateReaderContact(4, "138 0000 0005", "", &changed) ==
+                  UpdateReaderContactStatus::InvalidPhone &&
+              !changed && migrated.findReader(4)->legacyContact == "老王分机 123",
+          "联系方式：修改为不合法手机号被拒绝且原值与 legacyContact 不变");
+    check(migrated.updateReaderContact(2, "", " old@example.com ", &changed) ==
+                  UpdateReaderContactStatus::Ok &&
+              !changed,
+          "联系方式：两字段裁剪后均未变化时 changed 为假");
+    // 只有邮箱的旧读者允许保留缺失手机号并只改邮箱
+    check(migrated.updateReaderContact(2, "", "New.User@Example.COM", &changed) ==
+                  UpdateReaderContactStatus::Ok &&
+              changed && migrated.findReader(2)->phone.empty() &&
+              migrated.findReader(2)->email == "New.User@Example.COM",
+          "联系方式：缺手机号旧读者允许只修改邮箱且保留大小写");
+    // 补录旧备注读者的手机号与邮箱，同时 legacyContact 不被默默删除
+    check(migrated.updateReaderContact(4, "13900000004", "wang@example.com",
+                                       &changed) ==
+                  UpdateReaderContactStatus::Ok &&
+              changed && migrated.findReader(4)->phone == "13900000004" &&
+              migrated.findReader(4)->email == "wang@example.com" &&
+              migrated.findReader(4)->legacyContact == "老王分机 123",
+          "联系方式：补录两字段成功且不默默删除 legacyContact");
+    // 邮箱可用空串清空（对应 UI 输入 -）
+    check(migrated.updateReaderContact(4, "13900000004", "", &changed) ==
+                  UpdateReaderContactStatus::Ok &&
+              changed && migrated.findReader(4)->phone == "13900000004" &&
+              migrated.findReader(4)->email.empty(),
+          "联系方式：允许清空选填邮箱同时保留手机号");
+
+    // 5. 逾期联系名单与缺手机号旧读者借还/续借兼容性：
+    // reader 1 无联系方式（02-10, 02-05 -> 最早 02-05），reader 2 同名仅邮箱，
+    // reader 5 仅 legacyContact（02-12）；reader 3 今天应还（02-20 -> 不进逾期名单）。
+    int l1a = 0, l1b = 0, l2a = 0, l2hist = 0, l3 = 0, l5 = 0;
+    check(migrated.borrowBook(1, 1, makeDate(2026, 1, 11), &l1a) ==
+                  BorrowLoanStatus::Ok &&
+              migrated.borrowBook(1, 2, makeDate(2026, 1, 6), &l1b) ==
+                  BorrowLoanStatus::Ok &&
+              migrated.borrowBook(2, 3, makeDate(2026, 1, 9), &l2a) ==
+                  BorrowLoanStatus::Ok,
+          "联系方式：缺手机号旧读者允许正常借书");
+    migrated.borrowBook(2, 4, makeDate(2026, 1, 1), &l2hist);
+    check(migrated.returnBook(l2hist, makeDate(2026, 1, 5)) ==
+              ReturnLoanStatus::Ok,
+          "联系方式：缺手机号旧读者允许正常还书");
+    migrated.borrowBook(3, 4, makeDate(2026, 1, 21), &l3);   // due 02-20
+    migrated.borrowBook(5, 5, makeDate(2026, 1, 13), &l5);   // due 02-12
+
+    const ActiveLoansOverview ov =
+        migrated.activeLoansOverview(makeDate(2026, 2, 20), false);
+    check(ov.overdueContacts.size() == 3 && ov.overdueReaderCount == 3 &&
+              ov.overdueLoanCount == 4,
+          "联系名单：一人多册去重、同名不同编号分开、缺手机号与旧联系资料读者不遗漏、应还当天不进入");
+    check(ov.overdueContacts[0].readerId == 1 &&
+              ov.overdueContacts[0].overdueCount == 2 &&
+              ov.overdueContacts[0].phone.empty() &&
+              ov.overdueContacts[0].email.empty() &&
+              ov.overdueContacts[0].legacyContact.empty() &&
+              date_util::compare(ov.overdueContacts[0].earliestDueOn,
+                                 makeDate(2026, 2, 5)) == 0,
+          "联系名单：无联系方式读者仍出现且取最早应还日期排第一");
+    check(ov.overdueContacts[1].readerId == 2 &&
+              ov.overdueContacts[1].overdueCount == 1 &&
+              ov.overdueContacts[1].phone.empty() &&
+              ov.overdueContacts[1].email == "New.User@Example.COM" &&
+              date_util::compare(ov.overdueContacts[1].earliestDueOn,
+                                 makeDate(2026, 2, 8)) == 0,
+          "联系名单：关联读者最新手机号与邮箱且不计已还历史");
+    check(ov.overdueContacts[2].readerId == 5 &&
+              ov.overdueContacts[2].phone.empty() &&
+              ov.overdueContacts[2].legacyContact == "138 0000 0005",
+          "联系名单：旧联系资料读者保留原备注出现在联系名单");
+
+    // 缺手机号但非逾期读者（如还清并结清后的 reader 2 若借新书并在窗口内续借）允许正常借还和续借
+    int l2renew = 0;
+    check(migrated.returnBook(l2a, makeDate(2026, 2, 20)) ==
+                  ReturnLoanStatus::Ok &&
+              migrated.settleAllReaderFines(2, makeDate(2026, 2, 20)) ==
+                  SettleFinesStatus::Ok &&
+              migrated.borrowBook(2, 3, makeDate(2026, 2, 20), &l2renew) ==
+                  BorrowLoanStatus::Ok &&
+              migrated.renewLoan(l2renew, makeDate(2026, 3, 10)) ==
+                  RenewalEligibilityStatus::Ok,
+          "联系方式：只有邮箱、缺手机号的旧读者可正常借还与续借");
+
+    // 全部还清后从联系名单消失
+    migrated.returnBook(l1a, makeDate(2026, 2, 20));
+    migrated.returnBook(l1b, makeDate(2026, 2, 20));
+    migrated.returnBook(l5, makeDate(2026, 2, 20));
+    const ActiveLoansOverview afterClear =
+        migrated.activeLoansOverview(makeDate(2026, 2, 20), false);
+    check(afterClear.overdueContacts.empty(),
+          "联系名单：还清全部逾期后从名单消失");
+
+    // 续借后使用当前 dueOn
+    check(migrated.renewLoan(l3, makeDate(2026, 2, 20)) ==
+              RenewalEligibilityStatus::Ok,
+          "联系名单：续借准备");
+    const ActiveLoansOverview afterRenew =
+        migrated.activeLoansOverview(makeDate(2026, 2, 21), false);
+    check(afterRenew.overdueContacts.empty(),
+          "联系名单：续借后按新 dueOn 不误入逾期名单");
 }
 
 }  // namespace
@@ -1485,6 +1784,7 @@ int main() {
     checkRenewals();
     checkReaderSearchAndReturnLookup();
     checkActiveLoansOverview();
+    checkReaderContacts();
 
     std::cout << "CHECKS: " << g_checks << "，FAILURES: " << g_failures
               << "\n";

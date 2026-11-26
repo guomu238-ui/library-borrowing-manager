@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>图书借阅管理 · 管理员工作台（界面原型）</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell" id="app-shell">
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand-block">
+        <div class="brand-emblem" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"></path>
+            <path d="M8 7h8"></path>
+            <path d="M8 11h6"></path>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1 class="brand-title">馆藏与借阅工作台</h1>
+          <p class="brand-subtitle">管理员桌面原型</p>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="main-nav" aria-label="功能页面切换">
+        <button type="button" class="nav-item is-active" data-page="books" aria-current="page">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path></svg>
+          </span>
+          <span class="nav-label">图书与馆藏</span>
+        </button>
+
+        <button type="button" class="nav-item" data-page="readers">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+          </span>
+          <span class="nav-label">读者</span>
+        </button>
+
+        <button type="button" class="nav-item" data-page="circulation">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 1l4 4-4 4"></path><path d="M3 11V9a4 4 0 0 1 4-4h14"></path><path d="M7 23l-4-4 4-4"></path><path d="M21 13v2a4 4 0 0 1-4 4H3"></path></svg>
+          </span>
+          <span class="nav-label">借还办理</span>
+        </button>
+
+        <button type="button" class="nav-item" data-page="fees">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"></rect><line x1="2" y1="10" x2="22" y2="10"></line></svg>
+          </span>
+          <span class="nav-label">费用</span>
+        </button>
+
+        <button type="button" class="nav-item" data-page="statistics">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"></line><line x1="12" y1="20" x2="12" y2="4"></line><line x1="6" y1="20" x2="6" y2="14"></line></svg>
+          </span>
+          <span class="nav-label">统计</span>
+        </button>
+
+        <button type="button" class="nav-item" data-page="history">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><polyline points="12 7 12 12 15 14"></polyline></svg>
+          </span>
+          <span class="nav-label">历史查询</span>
+        </button>
+
+        <button type="button" class="nav-item" data-page="backup">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+          </span>
+          <span class="nav-label">备份恢复</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="rule-card">
+          <p class="rule-card-title">统一借阅基线</p>
+          <ul class="rule-list">
+            <li>上限 3 册 · 借期 30 天</li>
+            <li>续借窗口 0～15 天 · 至多 2 次</li>
+            <li>逾期每日 ¥0.10（不封顶）</li>
+            <li>还书与缴费互相独立</li>
+          </ul>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-column">
+      <header class="topbar">
+        <div class="topbar-heading">
+          <h2 class="page-title" id="page-title">图书与馆藏</h2>
+          <p class="page-subtitle" id="page-subtitle">浏览全馆书目、分类统计与每册实体馆藏状态</p>
+        </div>
+        <div class="topbar-meta">
+          <span class="proto-pill" id="proto-banner">界面原型 · 演示数据</span>
+          <span class="date-pill" id="demo-date-pill">统计基准日：2026-11-26</span>
+          <button type="button" class="btn btn-ghost btn-sm" id="toggle-detail-btn" aria-expanded="false">详情面板</button>
+        </div>
+      </header>
+
+      <div id="stale-generation-banner" class="callout callout-danger" hidden style="margin:10px 24px 0;display:none;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <span id="stale-generation-text">本机数据代已更新（可能因备份恢复或服务重启），当前页面旧上下文写入已被拦截，请手动刷新后重新核对再操作。</span>
+        <button type="button" class="btn btn-primary btn-sm" id="resync-generation-btn">手动刷新当前页面与新代数</button>
+      </div>
+
+      <div class="workspace-grid" id="workspace-grid">
+        <main class="content-pane" id="content-pane" tabindex="-1">
+          <!-- 各页面内容由 app.js 渲染 -->
+        </main>
+
+        <aside class="detail-pane" id="detail-pane" aria-label="统一详情面板" hidden>
+          <div class="detail-header">
+            <div>
+              <p class="detail-kicker" id="detail-kicker">详情面板</p>
+              <h3 class="detail-title" id="detail-title">未选择条目</h3>
+            </div>
+            <button type="button" class="btn-icon" id="close-detail-btn" aria-label="关闭详情面板" title="关闭详情面板">×</button>
+          </div>
+          <div class="detail-body" id="detail-body">
+            <p class="empty-hint">从左侧列表中点击任意书籍或读者，在此查看完整明细与关联记录。</p>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <!-- 统一确认预览弹窗 -->
+  <div class="modal-backdrop" id="preview-modal-backdrop" hidden>
+    <div class="modal-dialog" id="preview-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-note" tabindex="-1">
+      <div class="modal-header">
+        <div>
+          <span class="badge badge-warn">界面原型 · 操作确认预览</span>
+          <h3 class="modal-title" id="modal-title">确认操作预览</h3>
+        </div>
+        <button type="button" class="btn-icon" id="modal-close-btn" aria-label="关闭确认窗口">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-preview-grid" id="modal-preview-grid">
+          <dl class="slip-list" id="modal-slip-list"></dl>
+          <div class="modal-qr-card" id="modal-qr-slot" hidden></div>
+        </div>
+        <div class="modal-notice" id="modal-note"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" id="modal-cancel-btn">取消（返回修改）</button>
+        <button type="button" class="btn btn-primary is-pending" id="modal-submit-btn" disabled aria-disabled="true" title="接口待接入，当前仅展示提交预览">确认办理（待接入）</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 真实本机写入弹窗（第十二阶段 D/E：书籍与馆藏录入／读者新增与联系方式维护） -->
+  <div class="modal-backdrop" id="write-modal-backdrop" hidden>
+    <div class="modal-dialog" id="write-modal" role="dialog" aria-modal="true" aria-labelledby="write-modal-title" tabindex="-1">
+      <div class="modal-header">
+        <div>
+          <span class="badge badge-ok" id="write-modal-kicker">本机真实数据 · 写入保存</span>
+          <h3 class="modal-title" id="write-modal-title">新增条目</h3>
+        </div>
+        <button type="button" class="btn-icon" id="write-modal-close-btn" aria-label="关闭窗口">×</button>
+      </div>
+      <div class="modal-body" id="write-modal-body"></div>
+      <div class="modal-footer" id="write-modal-footer"></div>
+    </div>
+  </div>
+
+  <div class="sr-only" aria-live="polite" id="live-announcer"></div>
+
+  <script src="mock-data.js"></script>
+  <script src="data-access.js"></script>
+  <script src="http-data-access.js"></script>
+  <script src="reader-picker.js"></script>
+  <script src="readers-view.js"></script>
+  <script src="circulation-view.js"></script>
+  <script src="fees-view.js"></script>
+  <script src="statistics-view.js"></script>
+  <script src="management-view.js"></script>
+  <script src="history-view.js"></script>
+  <script src="backup-view.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

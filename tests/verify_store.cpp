@@ -184,8 +184,11 @@ void testRoundTrip(const fs::path& root) {
                   AddCopyStatus::Ok &&
               original.addCopy(bookB, &copyB) == AddCopyStatus::Ok,
           "准备馆藏（含闰日日期与带空白的位置）");
-    check(original.addReader("王 五　赵", &readerA) == AddReaderStatus::Ok &&
-              original.addReader("　李四 　", &readerB) == AddReaderStatus::Ok,
+    check(original.addReader("王 五　赵", "　 13800000001 　", "", &readerA) ==
+                  AddReaderStatus::Ok &&
+              original.addReader("　李四 　", "13800000002",
+                                 "User+Tag@Example.COM", &readerB) ==
+                  AddReaderStatus::Ok,
           "准备读者");
     check(original.borrowBook(readerA, copyA, date(2026, 1, 1), &loanA) ==
               BorrowLoanStatus::Ok,
@@ -205,7 +208,7 @@ void testRoundTrip(const fs::path& root) {
           "保存中文/引号/反斜杠数据：" + error);
 
     const std::string saved = readFileBytes(file);
-    check(saved.rfind("library-data 5\ncategories 6\n", 0) == 0,
+    check(saved.rfind("library-data 9\ncategories 6\n", 0) == 0,
           "保存文件以新格式标识与分类段开头");
     check(saved.find("\nbooks 2\n") != std::string::npos,
           "新格式保存书籍数量");
@@ -213,15 +216,23 @@ void testRoundTrip(const fs::path& root) {
           "保存文件对引号与反斜杠做转义");
     check(saved.find("\n1 3 \"") != std::string::npos,
           "书籍记录保存分类编号");
-    check(saved.find("\n1 1 2024-02-29 \"三楼 A 架\"\n") != std::string::npos,
-          "v3 馆藏行保存入库日期与裁剪后的存放位置");
-    check(saved.find("\n2 2 - \"\"\n") != std::string::npos,
-          "未登记日期与空位置按 v3 格式写出");
+    check(saved.find("\n1 1 2024-02-29 \"三楼 A 架\" 0\n") != std::string::npos,
+          "v9 馆藏行保存入库日期、存放位置与下架标志");
+    check(saved.find("\n2 2 - \"\" 0\n") != std::string::npos,
+          "未登记日期与空位置按 v9 格式写出");
+    check(saved.find("\n1 \"王 五　赵\" \"13800000001\" \"\" \"\" 1\n") !=
+              std::string::npos,
+          "v9 读者行保存裁剪后的合法手机号、空邮箱、空 legacyContact 与启用标志");
+    check(saved.find("\n2 \"李四\" \"13800000002\" \"User+Tag@Example.COM\" \"\" 1\n") !=
+              std::string::npos,
+          "v9 读者行保存手机号、保留大小写的邮箱与启用标志");
     check(saved.find("\n1 1 1 2026-01-01 2026-04-01 2026-02-25 2 "
                      "2026-01-20 2026-01-31 2026-03-02 "
-                     "2026-02-20 2026-03-02 2026-04-01\n") !=
+                     "2026-02-20 2026-03-02 2026-04-01 1\n") !=
               std::string::npos,
-          "v5 借阅行保存两条续借事件与前后应还日期");
+          "v8 借阅行保存两条续借事件与计费标志 1");
+    check(saved.find("\npayments 0\nend\n") != std::string::npos,
+          "v8 文件末尾写出 payments 段与 end");
 
     Library loaded;
     const storage::LoadOutcome outcome = storage::load_library(file, loaded);
@@ -275,7 +286,17 @@ void testRoundTrip(const fs::path& root) {
                       second != nullptr && !second->receivedOn.has_value() &&
                       second->location.empty();
     }
-    check(fieldsMatch, "加载后所有字段（含分类与馆藏元数据）与保存前完全一致");
+    if (fieldsMatch) {
+        const Reader* rA = loaded.findReader(readerA);
+        const Reader* rB = loaded.findReader(readerB);
+        fieldsMatch = rA != nullptr && rA->name == "王 五　赵" &&
+                      rA->phone == "13800000001" && rA->email.empty() &&
+                      rA->legacyContact.empty() && rB != nullptr &&
+                      rB->name == "李四" && rB->phone == "13800000002" &&
+                      rB->email == "User+Tag@Example.COM" &&
+                      rB->legacyContact.empty();
+    }
+    check(fieldsMatch, "加载后所有字段（含分类、馆藏元数据与读者联系方式）与保存前完全一致");
 
     int newBookId = 0;
     check(loaded.addBook("新书", "新作者", "ISBN-NEW", &newBookId) ==
@@ -325,8 +346,8 @@ void testLegacyV1Migration(const fs::path& root) {
           "v1 旧书全部归入“未分类”");
     const date_util::Date today = date(2026, 2, 5);
     check(loaded.borrowEligibility(1, today).status ==
-              BorrowEligibilityStatus::HasOverdue,
-          "v1 迁移后逾期记录仍能冻结读者");
+              BorrowEligibilityStatus::HasOverdueAndUnpaidFine,
+          "v1 迁移后未还逾期记录冻结读者并计费");
 
     int bookId = 0;
     std::string error;
@@ -334,20 +355,22 @@ void testLegacyV1Migration(const fs::path& root) {
               AddBookStatus::Ok,
           "v1 数据上可新增分类书籍");
     check(storage::save_library(file, loaded, error),
-          "保存 v1 数据成功升级为 v5：" + error);
+          "保存 v1 数据成功升级为 v8：" + error);
     const std::string upgraded = readFileBytes(file);
-    check(upgraded.rfind("library-data 5\ncategories 6\n", 0) == 0 &&
+    check(upgraded.rfind("library-data 9\ncategories 6\n", 0) == 0 &&
               upgraded.find("\nbooks 3\n") != std::string::npos,
-          "保存结果使用 v5 格式且分类不重复");
-    check(upgraded.find("\n1 1 - \"\"\n") != std::string::npos,
-          "v1 升级后馆藏默认未登记日期与空位置");
-    check(upgraded.find("\n1 1 1 2026-01-01 2026-01-31 - 0\n") !=
+          "保存结果使用 v9 格式且分类不重复");
+    check(upgraded.find("\n1 1 - \"\" 0\n") != std::string::npos,
+          "v1 升级后馆藏默认未登记日期、空位置与未下架标志");
+    check(upgraded.find("\n1 \"张三\" \"\" \"\" \"\" 1\n") != std::string::npos,
+          "v1 升级后旧读者三字段均为空字符串且默认启用");
+    check(upgraded.find("\n1 1 1 2026-01-01 2026-01-31 - 0 1\n") !=
               std::string::npos,
-          "v1 升级后借阅记录写入 0 次续借且无占位符");
+          "v1 升级后未归还借阅记录写入 0 次续借且计费标志为 1");
 
     Library reloaded;
     const storage::LoadOutcome again = storage::load_library(file, reloaded);
-    check(again.ok, "升级后的 v5 文件可重新加载：" + again.error);
+    check(again.ok, "升级后的 v8 文件可重新加载：" + again.error);
     check(reloaded.categories().size() == 6 &&
               reloaded.books().size() == 3 &&
               reloaded.books()[2].categoryId == 2,
@@ -412,9 +435,10 @@ void testOverduePersistence(const fs::path& root) {
     storage::LoadOutcome outcome = storage::load_library(file, loaded);
     check(outcome.ok, "加载逾期数据成功：" + outcome.error);
     BorrowEligibility eligibility = loaded.borrowEligibility(1, date(2026, 2, 1));
-    check(eligibility.status == BorrowEligibilityStatus::HasOverdue &&
+    check(eligibility.status ==
+                  BorrowEligibilityStatus::HasOverdueAndUnpaidFine &&
               eligibility.activeCount == 2 && eligibility.overdueCount == 1,
-          "重启后仍按日期计算逾期并冻结");
+          "重启后仍按日期计算逾期与欠费并冻结");
 
     check(loaded.returnBook(2, date(2026, 2, 1)) == ReturnLoanStatus::Ok,
           "归还一册未到期书");
@@ -423,20 +447,28 @@ void testOverduePersistence(const fs::path& root) {
     outcome = storage::load_library(file, afterFirst);
     check(outcome.ok, "再次加载成功：" + outcome.error);
     eligibility = afterFirst.borrowEligibility(1, date(2026, 2, 1));
-    check(eligibility.status == BorrowEligibilityStatus::HasOverdue,
+    check(eligibility.status ==
+              BorrowEligibilityStatus::HasOverdueAndUnpaidFine,
           "还一册逾期外的书后仍冻结");
 
     check(afterFirst.returnBook(1, date(2026, 2, 1)) == ReturnLoanStatus::Ok,
           "归还最后一册逾期书");
+    check(afterFirst.borrowEligibility(1, date(2026, 2, 1)).status ==
+              BorrowEligibilityStatus::HasUnpaidFine,
+          "归还逾期书后仍有未结清欠费时仍限制借书");
+    check(afterFirst.settleAllReaderFines(1, date(2026, 2, 1)) ==
+              SettleFinesStatus::Ok,
+          "结清逾期费用");
     check(storage::save_library(file, afterFirst, error),
-          "保存还清结果：" + error);
+          "保存还清与结清结果：" + error);
     Library afterAll;
     outcome = storage::load_library(file, afterAll);
     check(outcome.ok, "还清后加载成功：" + outcome.error);
     eligibility = afterAll.borrowEligibility(1, date(2026, 2, 1));
     check(eligibility.status == BorrowEligibilityStatus::Ok &&
-              eligibility.activeCount == 0 && eligibility.overdueCount == 0,
-          "还清逾期书并重启后恢复借书资格");
+              eligibility.activeCount == 0 && eligibility.overdueCount == 0 &&
+              eligibility.unpaidFineCents == 0,
+          "还清逾期书并结清欠费重启后恢复借书资格");
 }
 
 void testSaveFailure(const fs::path& root) {
@@ -481,7 +513,7 @@ void testCorruptFiles(const fs::path& root) {
                             "截断文件", "");
     loadFailsWithoutChanges(
         write("version.txt",
-              "library-data 9\ncategories 0\nbooks 0\ncopies 0\nreaders 0\n"
+              "library-data 99\ncategories 0\nbooks 0\ncopies 0\nreaders 0\n"
               "loans 0\nend\n"),
         "未知格式版本", "版本");
     loadFailsWithoutChanges(
@@ -625,7 +657,7 @@ void testCorruptFiles(const fs::path& root) {
         "v3 截断文件", "");
     loadFailsWithoutChanges(
         write("v3-version.txt",
-              "library-data 6\ncategories 1\n1 \"未分类\"\n"
+              "library-data 99\ncategories 1\n1 \"未分类\"\n"
               "books 0\ncopies 0\nreaders 0\nloans 0\nend\n"),
         "不支持的新版本", "版本");
 
@@ -726,6 +758,110 @@ void testCorruptFiles(const fs::path& root) {
                        "2026-02-20 2026-03-02 2026-04-01\nend\n"),
         "v5 归还早于第二次续借", "归还日期早于最后一次续借日期");
 
+    const std::string v6Head =
+        "library-data 6\n"
+        "categories 1\n1 \"未分类\"\n"
+        "books 0\ncopies 0\nreaders 1\n";
+    loadFailsWithoutChanges(
+        write("v6-missing-contact.txt",
+              v6Head + "1 \"R\"\nloans 0\nend\n"),
+        "v6 读者缺少联系方式", "联系方式");
+    loadFailsWithoutChanges(
+        write("v6-unquoted-contact.txt",
+              v6Head + "1 \"R\" 13800000001\nloans 0\nend\n"),
+        "v6 读者联系方式未加引号", "联系方式");
+    loadFailsWithoutChanges(
+        write("v6-extra-reader-field.txt",
+              v6Head + "1 \"R\" \"13800000001\" extra\nloans 0\nend\n"),
+        "v6 读者记录多余字段", "多余");
+
+    const std::string v7Head =
+        "library-data 7\n"
+        "categories 1\n1 \"未分类\"\n"
+        "books 0\ncopies 0\nreaders 1\n";
+    loadFailsWithoutChanges(
+        write("v7-missing-field.txt",
+              v7Head + "1 \"R\" \"13800000001\" \"\"\nloans 0\nend\n"),
+        "v7 读者缺少旧联系资料字段", "旧联系资料");
+    loadFailsWithoutChanges(
+        write("v7-unquoted-field.txt",
+              v7Head + "1 \"R\" 13800000001 \"\" \"\"\nloans 0\nend\n"),
+        "v7 读者字段未加引号", "读者记录");
+    loadFailsWithoutChanges(
+        write("v7-extra-field.txt",
+              v7Head + "1 \"R\" \"13800000001\" \"\" \"\" extra\nloans 0\nend\n"),
+        "v7 读者记录多余字段", "多余");
+    loadFailsWithoutChanges(
+        write("v7-bad-phone.txt",
+              v7Head + "1 \"R\" \"138 0000 0001\" \"\" \"\"\nloans 0\nend\n"),
+        "v7 读者非空非法手机号拒绝启动", "手机号");
+    loadFailsWithoutChanges(
+        write("v7-bad-email.txt",
+              v7Head + "1 \"R\" \"\" \"bad@.com\" \"\"\nloans 0\nend\n"),
+        "v7 读者非空非法邮箱拒绝启动", "邮箱");
+
+    const std::string v8BasePrefix =
+        "library-data 8\n"
+        "categories 1\n1 \"未分类\"\n"
+        "books 1\n1 1 \"T\" \"A\" \"I1\"\n"
+        "copies 2\n1 1 - \"\"\n2 1 - \"\"\n"
+        "readers 2\n1 \"R1\" \"13800000001\" \"\" \"\"\n2 \"R2\" \"13800000002\" \"\" \"\"\n";
+    loadFailsWithoutChanges(
+        write("v8-missing-fine-flag.txt",
+              v8BasePrefix + "loans 1\n1 1 1 2026-01-01 2026-01-31 - 0\npayments 0\nend\n"),
+        "v8 借阅缺少历史计费标志", "计费标志");
+    loadFailsWithoutChanges(
+        write("v8-bad-fine-flag.txt",
+              v8BasePrefix + "loans 1\n1 1 1 2026-01-01 2026-01-31 - 0 2\npayments 0\nend\n"),
+        "v8 借阅非法计费标志 2", "计费标志");
+    loadFailsWithoutChanges(
+        write("v8-exempt-open-loan.txt",
+              v8BasePrefix + "loans 1\n1 1 1 2026-01-01 2026-01-31 - 0 0\npayments 0\nend\n"),
+        "v8 未归还记录禁止伪造免追收标志 0", "免追收");
+    loadFailsWithoutChanges(
+        write("v8-missing-payments.txt",
+              v8BasePrefix + "loans 0\nend\n"),
+        "v8 缺少 payments 段", "payments");
+    loadFailsWithoutChanges(
+        write("v8-neg-payment.txt",
+              v8BasePrefix + "loans 1\n1 1 1 2026-01-01 2026-01-31 - 0 1\n"
+                             "payments 1\n1 1 2026-02-05 -10 1\n1 10\nend\n"),
+        "v8 负数缴费金额拒绝", "总金额");
+    loadFailsWithoutChanges(
+        write("v8-overpay-early.txt",
+              v8BasePrefix + "loans 1\n1 1 1 2026-01-01 2026-01-31 2026-02-10 0 1\n"
+                             "payments 1\n1 1 2026-02-05 100 1\n1 100\nend\n"),
+        "v8 超额缴费拒绝（不能用 02-10 滞纳金证明 02-05 可收 1.00 元）", "超过");
+    loadFailsWithoutChanges(
+        write("v8-duplicate-alloc.txt",
+              v8BasePrefix + "loans 1\n1 1 1 2026-01-01 2026-01-31 - 0 1\n"
+                             "payments 1\n1 1 2026-02-05 20 2\n1 10\n1 10\nend\n"),
+        "v8 同笔缴费重复分配同一借阅拒绝", "重复分配");
+    loadFailsWithoutChanges(
+        write("v8-wrong-reader.txt",
+              v8BasePrefix + "loans 1\n1 1 1 2026-01-01 2026-01-31 - 0 1\n"
+                             "payments 1\n1 2 2026-02-05 10 1\n1 10\nend\n"),
+        "v8 分配借阅不属于付款读者拒绝", "不属于该读者");
+    loadFailsWithoutChanges(
+        write("v8-sum-mismatch.txt",
+              v8BasePrefix + "loans 1\n1 1 1 2026-01-01 2026-01-31 - 0 1\n"
+                             "payments 1\n1 1 2026-02-05 50 1\n1 10\nend\n"),
+        "v8 总金额与分配之和不符拒绝", "不一致");
+    loadFailsWithoutChanges(
+        write("v8-pay-exempt.txt",
+              v8BasePrefix + "loans 1\n1 1 1 2026-01-01 2026-01-31 2026-02-05 0 0\n"
+                             "payments 1\n1 1 2026-02-05 10 1\n1 10\nend\n"),
+        "v8 向免追收历史分配费用拒绝", "免追收");
+    loadFailsWithoutChanges(
+        write("v8-truncated-payment.txt",
+              v8BasePrefix + "loans 1\n1 1 1 2026-01-01 2026-01-31 - 0 1\n"
+                             "payments 1\n1 1 2026-02-05 10 1\nend\n"),
+        "v8 缴费分配行数不符/截断拒绝", "");
+    loadFailsWithoutChanges(
+        write("v8-trailing.txt",
+              v8BasePrefix + "loans 0\npayments 0\nend\nextra\n"),
+        "v8 结束标识后存在尾随数据拒绝", "多余");
+
     // UTF-8 BOM 是常见编辑器行为，应能正常加载。
     const fs::path bomFile =
         write("bom.txt", "\xEF\xBB\xBF" + minimal);
@@ -756,7 +892,7 @@ void testChinesePath(const fs::path& root) {
     Library library;
     int bookId = 0;
     library.addBook("中文书名", "中文作者", "ISBN-中文", &bookId);
-    library.addReader("王　五 赵", nullptr);
+    library.addReader("王　五 赵", "13800000009", "", nullptr);
     std::string error;
     check(storage::save_library(file, library, error),
           "中文与空格路径可保存：" + pathText(file) + " " + error);
@@ -831,7 +967,7 @@ void testIdExhaustion(const fs::path& root) {
           "书籍编号用尽时不写回编号、不新增");
     check(library.addCopy(maxId, &newId) == AddCopyStatus::CopyIdExhausted,
           "馆藏编号用尽时新增返回明确失败");
-    check(library.addReader("新读者", &newId) ==
+    check(library.addReader("新读者", "13800000010", "", &newId) ==
               AddReaderStatus::ReaderIdExhausted,
           "读者编号用尽时新增返回明确失败");
     check(library.borrowBook(maxId, maxId, date(2026, 2, 1), &newId) ==
@@ -850,6 +986,34 @@ void testIdExhaustion(const fs::path& root) {
     check(withOpenLoan.returnBook(maxId, date(2026, 2, 1)) ==
               ReturnLoanStatus::Ok,
           "编号用尽后已有借阅记录仍可归还");
+    openLoan.payments.push_back(PaymentRecord{
+        maxId, maxId, date(2026, 2, 5), 10, {PaymentAllocation{maxId, 10}}});
+    Library withMaxPayment;
+    check(withMaxPayment.restoreFromSnapshot(openLoan, error),
+          "缴费编号达 int 上限数据可恢复：" + error);
+    // 借出逾期产生新欠费前先验证归还另一条或新增：若给上限读者再挂一条未还逾期则可测 PaymentIdExhausted
+    LibrarySnapshot maxPaySnap;
+    maxPaySnap.legacyV1 = true;
+    maxPaySnap.books.push_back(Book{1, "B1", "A", "I-PMAX"});
+    maxPaySnap.copies.push_back(BookCopy{1, 1});
+    maxPaySnap.copies.push_back(BookCopy{2, 1});
+    maxPaySnap.readers.push_back(Reader{1, "R", "13800000001", "", ""});
+    Loan paidLoan = makeLoan(1, 1, 1, date(2026, 1, 1), std::nullopt);
+    Loan unpaidLoan = makeLoan(2, 1, 2, date(2026, 1, 1), std::nullopt);
+    maxPaySnap.loans.push_back(paidLoan);
+    maxPaySnap.loans.push_back(unpaidLoan);
+    maxPaySnap.payments.push_back(PaymentRecord{
+        maxId, 1, date(2026, 2, 5), 50, {PaymentAllocation{1, 50}}});
+    Library exhaustPayLib;
+    check(exhaustPayLib.restoreFromSnapshot(maxPaySnap, error),
+          "缴费编号用尽前提加载：" + error);
+    check(exhaustPayLib.settleAllReaderFines(1, date(2026, 2, 5)) ==
+              SettleFinesStatus::PaymentIdExhausted,
+          "缴费编号用尽后登记缴费失败，不改动付款列表");
+    check(exhaustPayLib.payments().size() == 1 &&
+              exhaustPayLib.returnBook(2, date(2026, 2, 5)) ==
+                  ReturnLoanStatus::Ok,
+          "缴费编号用尽后仍允许正常还书");
 
     check(storage::save_library(file, library, error), "编号用尽数据可保存：" + error);
     Library reloaded;
@@ -913,7 +1077,7 @@ void testCategoryRules() {
     library.addCopy(bookId, &copy1);
     library.addCopy(bookId, &copy2);
     int readerId = 0;
-    library.addReader("读者", &readerId);
+    library.addReader("读者", "13800000011", "", &readerId);
     int loanId = 0;
     check(library.borrowBook(readerId, copy1, date(2026, 1, 1), &loanId) ==
               BorrowLoanStatus::Ok,
@@ -1153,19 +1317,24 @@ void testV2Upgrade(const fs::path& root) {
 
     int readerId = 0;
     std::string error;
-    check(loaded.addReader("升级读者", &readerId) == AddReaderStatus::Ok,
+    check(loaded.addReader("升级读者", "13800000012", "", &readerId) ==
+              AddReaderStatus::Ok,
           "v2 数据上可新增读者");
-    check(storage::save_library(file, loaded, error), "v2 保存升级为 v5：" + error);
+    check(storage::save_library(file, loaded, error), "v2 保存升级为 v8：" + error);
     const std::string upgraded = readFileBytes(file);
-    check(upgraded.rfind("library-data 5\n", 0) == 0 &&
-              upgraded.find("\n1 1 - \"\"\n") != std::string::npos,
-          "v2 升级后为 v5 且馆藏元数据未知");
+    check(upgraded.rfind("library-data 9\n", 0) == 0 &&
+              upgraded.find("\n1 1 - \"\" 0\n") != std::string::npos,
+          "v2 升级后为 v9 且馆藏元数据未知");
     Library reloaded;
     const storage::LoadOutcome again = storage::load_library(file, reloaded);
     check(again.ok && reloaded.readers().size() == 2 &&
               reloaded.findReader(2) != nullptr &&
-              reloaded.findReader(2)->name == "升级读者",
-          "升级后的 v5 文件可重新加载：" + again.error);
+              reloaded.findReader(2)->name == "升级读者" &&
+              reloaded.findReader(2)->phone == "13800000012" &&
+              reloaded.findReader(1)->phone.empty() &&
+              reloaded.findReader(1)->email.empty() &&
+              reloaded.findReader(1)->legacyContact.empty(),
+          "升级后的 v8 文件可重新加载：" + again.error);
 }
 
 void testV3Upgrade(const fs::path& root) {
@@ -1200,18 +1369,18 @@ void testV3Upgrade(const fs::path& root) {
 
     int readerId = 0;
     std::string error;
-    loaded.addReader("升级读者", &readerId);
-    check(storage::save_library(file, loaded, error), "v3 保存升级为 v5：" + error);
+    loaded.addReader("升级读者", "13800000013", "", &readerId);
+    check(storage::save_library(file, loaded, error), "v3 保存升级为 v8：" + error);
     const std::string upgraded = readFileBytes(file);
-    check(upgraded.rfind("library-data 5\n", 0) == 0 &&
-              upgraded.find("\n1 1 1 2026-01-01 2026-01-31 - 0\n") !=
+    check(upgraded.rfind("library-data 9\n", 0) == 0 &&
+              upgraded.find("\n1 1 1 2026-01-01 2026-01-31 - 0 1\n") !=
                   std::string::npos,
-          "v3 升级后借阅行写入 0 次续借且无占位符");
+          "v3 升级后未归还借阅行写入 0 次续借与计费标志 1");
     Library reloaded;
     const storage::LoadOutcome again = storage::load_library(file, reloaded);
     check(again.ok && reloaded.findLoan(1) != nullptr &&
               reloaded.findLoan(1)->renewals.empty(),
-          "升级后的 v5 文件可重新加载：" + again.error);
+          "升级后的 v8 文件可重新加载：" + again.error);
 }
 
 void testV4EarlyRenewalUpgrade(const fs::path& root) {
@@ -1258,21 +1427,246 @@ void testV4EarlyRenewalUpgrade(const fs::path& root) {
 
     std::string error;
     check(storage::save_library(file, loaded, error),
-          "v4 保存升级为 v5：" + error);
+          "v4 保存升级为 v8：" + error);
     const std::string upgraded = readFileBytes(file);
-    check(upgraded.rfind("library-data 5\n", 0) == 0 &&
+    check(upgraded.rfind("library-data 9\n", 0) == 0 &&
               upgraded.find("\n1 1 1 2026-01-01 2026-04-01 - 2 "
                             "2026-01-05 2026-01-31 2026-03-02 "
-                            "2026-02-20 2026-03-02 2026-04-01\n") !=
+                            "2026-02-20 2026-03-02 2026-04-01 1\n") !=
                   std::string::npos,
-          "v4 升级为 v5 后保留早期历史与第二次续借事件");
+          "v4 升级为 v9 后保留早期历史、第二次续借事件与计费标志 1");
 
     Library reloaded;
     const storage::LoadOutcome again = storage::load_library(file, reloaded);
     check(again.ok && reloaded.findLoan(1) != nullptr &&
               reloaded.findLoan(1)->renewals.size() == 2 &&
               sameDate(reloaded.findLoan(1)->dueOn, date(2026, 4, 1)),
-          "含早期历史的 v5 文件可再次加载：" + again.error);
+          "含早期历史的 v8 文件可再次加载：" + again.error);
+}
+
+void testV5UpgradeAndEmptyContact(const fs::path& root) {
+    const fs::path dir = root / "v5-upgrade";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path file = dir / "library.txt";
+    const std::string legacyV5 =
+        "library-data 5\n"
+        "categories 1\n"
+        "1 \"未分类\"\n"
+        "books 1\n"
+        "1 1 \"旧书V5\" \"作者\" \"ISBN-V5\"\n"
+        "copies 1\n"
+        "1 1 2024-02-29 \"三楼\"\n"
+        "readers 1\n"
+        "1 \"V5读者\"\n"
+        "loans 1\n"
+        "1 1 1 2026-01-01 2026-04-01 - 2 "
+        "2026-01-20 2026-01-31 2026-03-02 "
+        "2026-02-20 2026-03-02 2026-04-01\n"
+        "end\n";
+    writeFileBytes(file, legacyV5);
+
+    Library loaded;
+    const storage::LoadOutcome outcome = storage::load_library(file, loaded);
+    check(outcome.ok, "v5 文件可兼容加载：" + outcome.error);
+    if (!outcome.ok) {
+        return;
+    }
+    check(readFileBytes(file) == legacyV5, "v5 只读加载不修改文件字节");
+    check(loaded.readers().size() == 1 &&
+              loaded.readers()[0].phone.empty() &&
+              loaded.readers()[0].email.empty() &&
+              loaded.readers()[0].legacyContact.empty(),
+          "v5 旧读者三字段均恢复为空且不编造");
+
+    std::string error;
+    check(loaded.updateReaderContact(1, "  13900001111  ", "") ==
+              UpdateReaderContactStatus::Ok,
+          "可补录旧读者手机号");
+    check(storage::save_library(file, loaded, error),
+          "v5 补录联系方式后升级为 v8：" + error);
+    const std::string upgraded = readFileBytes(file);
+    check(upgraded.rfind("library-data 9\n", 0) == 0 &&
+              upgraded.find("\n1 \"V5读者\" \"13900001111\" \"\" \"\" 1\n") !=
+                  std::string::npos,
+          "v5 升级为 v9 后保留两次续借历史并写出三字段与启用标志");
+
+    Library reloaded;
+    const storage::LoadOutcome again = storage::load_library(file, reloaded);
+    check(again.ok && reloaded.findReader(1) != nullptr &&
+              reloaded.findReader(1)->phone == "13900001111" &&
+              reloaded.findLoan(1)->renewals.size() == 2,
+          "升级后的 v8 文件可重新加载：" + again.error);
+}
+
+void testV6MigrationAndV7RoundTrip(const fs::path& root) {
+    const fs::path dir = root / "v6-migration";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path file = dir / "library.txt";
+    const std::string v6Mixed =
+        "library-data 6\n"
+        "categories 6\n"
+        "1 \"未分类\"\n"
+        "2 \"文学\"\n"
+        "3 \"计算机\"\n"
+        "4 \"历史\"\n"
+        "5 \"科学\"\n"
+        "6 \"艺术\"\n"
+        "books 0\n"
+        "copies 0\n"
+        "readers 6\n"
+        "1 \"空读者\" \"\"\n"
+        "2 \"手机号读者\" \" 13800000002 \"\n"
+        "3 \"邮箱读者\" \"User+Tag@Sub.Example.COM\"\n"
+        "4 \"带引号备注\" \"分机 \\\"A\\\" \\\\ 42\"\n"
+        "5 \"带空格号\" \"138 0000 0005\"\n"
+        "6 \"错邮箱\" \"bad@.com\"\n"
+        "loans 0\n"
+        "end\n";
+    writeFileBytes(file, v6Mixed);
+
+    Library loaded;
+    const storage::LoadOutcome outcome = storage::load_library(file, loaded);
+    check(outcome.ok, "既有 v6 混合联系方式文件可兼容加载：" + outcome.error);
+    if (!outcome.ok) {
+        return;
+    }
+    check(readFileBytes(file) == v6Mixed, "v6 混合联系方式只读加载不修改原文件");
+    check(loaded.readers().size() == 6 &&
+              loaded.findReader(1)->phone.empty() &&
+              loaded.findReader(1)->email.empty() &&
+              loaded.findReader(1)->legacyContact.empty() &&
+              loaded.findReader(2)->phone == "13800000002" &&
+              loaded.findReader(2)->email.empty() &&
+              loaded.findReader(2)->legacyContact.empty() &&
+              loaded.findReader(3)->phone.empty() &&
+              loaded.findReader(3)->email == "User+Tag@Sub.Example.COM" &&
+              loaded.findReader(3)->legacyContact.empty() &&
+              loaded.findReader(4)->phone.empty() &&
+              loaded.findReader(4)->email.empty() &&
+              loaded.findReader(4)->legacyContact == "分机 \"A\" \\ 42" &&
+              loaded.findReader(5)->phone.empty() &&
+              loaded.findReader(5)->legacyContact == "138 0000 0005" &&
+              loaded.findReader(6)->phone.empty() &&
+              loaded.findReader(6)->legacyContact == "bad@.com",
+          "v6 迁移准确拆分 phone / email / legacyContact，邮箱不入 phone、空格旧号不清洗");
+
+    // 迁移库上新登记依然严格强制 phone 必填且合法、email 选填合法
+    int badId = -1;
+    check(loaded.addReader("新用户", "", "a@b.com", &badId) ==
+                  AddReaderStatus::EmptyPhone &&
+              badId == -1,
+          "v6 迁移库新增读者仍拒绝空手机号");
+
+    // 其他写操作（加书、修改第 3 位仅邮箱旧读者补全邮箱、保留第 4 位 legacyContact）升级保存为 v7
+    int bookId = 0;
+    check(loaded.addBook("新书", "作者", "ISBN-MIX-1", 2, &bookId) ==
+              AddBookStatus::Ok,
+          "v6 迁移库新增书籍准备");
+    check(loaded.updateReaderContact(3, "", "New@Example.COM") ==
+              UpdateReaderContactStatus::Ok,
+          "缺手机号旧读者允许只修改邮箱");
+    check(loaded.updateReaderContact(4, "13900000004", "") ==
+              UpdateReaderContactStatus::Ok,
+          "补录带旧备注读者手机号时保留其 legacyContact");
+    std::string error;
+    check(storage::save_library(file, loaded, error),
+          "v6 迁移库保存升级为 v8：" + error);
+
+    const std::string saved = readFileBytes(file);
+    check(saved.rfind("library-data 9\n", 0) == 0 &&
+              saved.find("\n4 \"带引号备注\" \"13900000004\" \"\" \"分机 \\\"A\\\" \\\\ 42\" 1\n") !=
+                  std::string::npos,
+          "升级 v9 后同时保存新手机号、旧转义备注与启用标志");
+
+    Library reloaded;
+    const storage::LoadOutcome again = storage::load_library(file, reloaded);
+    check(again.ok && reloaded.readers().size() == 6 &&
+              reloaded.findReader(1)->phone.empty() &&
+              reloaded.findReader(3)->phone.empty() &&
+              reloaded.findReader(3)->email == "New@Example.COM" &&
+              reloaded.findReader(4)->phone == "13900000004" &&
+              reloaded.findReader(4)->legacyContact == "分机 \"A\" \\ 42" &&
+              reloaded.findReader(5)->legacyContact == "138 0000 0005" &&
+              reloaded.findReader(6)->legacyContact == "bad@.com",
+          "v8 文件二次加载后全部三字段与历史往返一致：" + again.error);
+}
+
+void testV7FineMigrationAndPaymentRoundTrip(const fs::path& root) {
+    const fs::path dir = root / "v7-fine-migration";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path file = dir / "library.txt";
+    // v7 包含：1) 启用前已归还且当时逾期过的历史记录（应免追收 fineApplicable=0）；
+    // 2) 启用时仍未归还的逾期记录（fineApplicable=1，正常计费且归还后仍计费并固定金额）。
+    const std::string legacyV7 =
+        "library-data 7\n"
+        "categories 6\n"
+        "1 \"未分类\"\n"
+        "2 \"文学\"\n"
+        "3 \"计算机\"\n"
+        "4 \"历史\"\n"
+        "5 \"科学\"\n"
+        "6 \"艺术\"\n"
+        "books 1\n"
+        "1 3 \"编译原理\" \"Aho\" \"ISBN-V7-FINE\"\n"
+        "copies 2\n"
+        "1 1 2025-01-01 \"A1\"\n"
+        "2 1 2025-01-01 \"A2\"\n"
+        "readers 1\n"
+        "1 \"迁移读者\" \"13800000077\" \"\" \"\"\n"
+        "loans 2\n"
+        "1 1 1 2025-10-01 2025-10-31 2025-11-10 0\n"
+        "2 1 2 2025-12-01 2025-12-31 - 0\n"
+        "end\n";
+    writeFileBytes(file, legacyV7);
+
+    Library loaded;
+    const storage::LoadOutcome outcome = storage::load_library(file, loaded);
+    check(outcome.ok, "v7 迁移文件可加载：" + outcome.error);
+    if (!outcome.ok) {
+        return;
+    }
+    check(readFileBytes(file) == legacyV7, "v7 只读加载不修改原文件字节");
+    check(!loaded.findLoan(1)->fineApplicable &&
+              loaded.findLoan(2)->fineApplicable,
+          "v7 迁移：已归还历史免追收（false），仍未归还继续计费（true）");
+
+    // 对未还的第 2 条先归还（2026-01-05，逾期 5 天 = 50 分）再登记付款，写回 v8 并重载
+    check(loaded.returnBook(2, date(2026, 1, 5)) == ReturnLoanStatus::Ok,
+          "迁移后归还第 2 条逾期借阅");
+    check(loaded.findLoan(2)->fineApplicable,
+          "归还后历史计费标志仍保持 true，不能重置成免追收");
+    PaymentRecord pay;
+    check(loaded.settleAllReaderFines(1, date(2026, 1, 5), &pay) ==
+              SettleFinesStatus::Ok &&
+              pay.id == 1 && pay.totalCents == 50 &&
+              pay.allocations.size() == 1 &&
+              pay.allocations[0].loanId == 2 &&
+              pay.allocations[0].amountCents == 50,
+          "只对第 2 条计费借阅收款 50 分，不追收第 1 条已还旧历史");
+
+    std::string error;
+    check(storage::save_library(file, loaded, error),
+          "保存迁移与缴费为 v8：" + error);
+    const std::string v8Text = readFileBytes(file);
+    check(v8Text.rfind("library-data 9\n", 0) == 0 &&
+              v8Text.find("\n1 1 1 2025-10-01 2025-10-31 2025-11-10 0 0\n") !=
+                  std::string::npos &&
+              v8Text.find("\n2 1 2 2025-12-01 2025-12-31 2026-01-05 0 1\n") !=
+                  std::string::npos &&
+              v8Text.find("\npayments 1\n1 1 2026-01-05 50 1\n2 50\nend\n") !=
+                  std::string::npos,
+          "v9 正确持久化 fineApplicable 0/1 与 payments 分配明细");
+
+    Library reloaded;
+    const storage::LoadOutcome again = storage::load_library(file, reloaded);
+    check(again.ok && !reloaded.findLoan(1)->fineApplicable &&
+              reloaded.findLoan(2)->fineApplicable &&
+              reloaded.payments().size() == 1 &&
+              reloaded.payments()[0].totalCents == 50,
+          "v8 重载后免追收身份、已还计费身份与缴费事实完整保留：" + again.error);
 }
 
 }  // namespace
@@ -1285,6 +1679,9 @@ int main() {
     testV2Upgrade(root);
     testV3Upgrade(root);
     testV4EarlyRenewalUpgrade(root);
+    testV5UpgradeAndEmptyContact(root);
+    testV6MigrationAndV7RoundTrip(root);
+    testV7FineMigrationAndPaymentRoundTrip(root);
     testEmptyAndNonContiguous(root);
     testOverduePersistence(root);
     testSaveFailure(root);

@@ -6,21 +6,29 @@
 #include <sstream>
 #include <utility>
 
+#include "model/fine.h"
 #include "query/borrowing_statistics.h"
+#include "query/fine_summary.h"
 #include "storage/library_store.h"
+#include "util/contact.h"
 #include "util/date.h"
 #include "util/text.h"
 
 namespace {
 
-// 馆藏状态补充标注：总数为 0 与“有册但全部借出”是两种不同情况，
-// 列表、搜索、借书浏览与详情统一使用这里生成的文字。
+// 馆藏状态补充标注：区分“未收藏”“全部已下架”“暂无可借馆藏（含借出/部分下架）”，
+// 列表、搜索、借书浏览、排行与详情统一使用这里生成的文字。
 std::string availabilityNote(const CopyAvailability& availability) {
     if (availability.total == 0) {
         return "（本馆暂未收藏）";
     }
+    if (availability.withdrawn == availability.total) {
+        return "（当前全部馆藏已下架）";
+    }
     if (availability.available == 0) {
-        return "（当前暂无可借馆藏）";
+        return availability.withdrawn > 0
+                   ? "（当前暂无可借馆藏，已全部借出或下架）"
+                   : "（当前暂无可借馆藏）";
     }
     return std::string();
 }
@@ -31,7 +39,8 @@ std::string availabilitySummary(const Library& library, int bookId) {
     std::ostringstream summary;
     summary << "馆藏 " << availability.total << " 册，已借出 "
             << availability.borrowed << " 册，可借 " << availability.available
-            << " 册" << availabilityNote(availability);
+            << " 册，已下架 " << availability.withdrawn << " 册"
+            << availabilityNote(availability);
     return summary.str();
 }
 
@@ -44,6 +53,7 @@ CatalogSummary scopeSummaryOf(const Library& library, int scopeCategoryId) {
         summary.copyCount += availability.total;
         summary.borrowedCount += availability.borrowed;
         summary.availableCount += availability.available;
+        summary.withdrawnCount += availability.withdrawn;
     }
     return summary;
 }
@@ -98,10 +108,12 @@ std::string copyMetadataText(const BookCopy& copy) {
     return text.str();
 }
 
-// 单册馆藏的展示行：编号、可借状态、入库日期与存放位置。
+// 单册馆藏的展示行：编号、状态（优先识别已下架）、入库日期与存放位置。
 std::string copyDisplayLine(const Library& library, const BookCopy& copy) {
-    return "馆藏编号 " + std::to_string(copy.id) + "（" +
-           (library.isCopyOnLoan(copy.id) ? "已借出" : "可借") + "），" +
+    const char* statusLabel = copy.withdrawn
+        ? "已下架"
+        : (library.isCopyOnLoan(copy.id) ? "已借出" : "可借");
+    return "馆藏编号 " + std::to_string(copy.id) + "（" + statusLabel + "），" +
            copyMetadataText(copy);
 }
 
@@ -118,16 +130,38 @@ void printCopyDetail(const Library& library, const BookCopy& copy) {
         }
     }
     std::cout << "，" << copyMetadataText(copy) << "，状态："
-              << (library.isCopyOnLoan(copy.id) ? "已借出" : "可借") << "。\n";
+              << (copy.withdrawn
+                      ? "已下架"
+                      : (library.isCopyOnLoan(copy.id) ? "已借出" : "可借"))
+              << "。\n";
 }
 
-// 借阅资格的结论文案：读者查询结果与读者摘要共用，避免两处说法不一致。
-std::string eligibilityText(BorrowEligibilityStatus status) {
-    switch (status) {
+// 借阅资格的结论文案：读者查询结果、读者摘要与费用页面共用，避免说法不一致。
+std::string eligibilityText(const BorrowEligibility& eligibility) {
+    switch (eligibility.status) {
         case BorrowEligibilityStatus::Ok:
             return "可以继续借书。";
+        case BorrowEligibilityStatus::ReaderDisabled: {
+            std::string msg = "读者已停用，暂停借书与续借";
+            if (eligibility.overdueCount > 0 || eligibility.unpaidFineCents > 0) {
+                msg += "（另有 " + std::to_string(eligibility.overdueCount) +
+                       " 册逾期、待缴 ¥" +
+                       fine::formatYuan(eligibility.unpaidFineCents) + "）";
+            }
+            return msg + "。";
+        }
         case BorrowEligibilityStatus::HasOverdue:
-            return "逾期冻结中，暂时不能借书。";
+            return "逾期冻结中（仍有 " + std::to_string(eligibility.overdueCount) +
+                   " 册逾期未还），暂时不能借书。";
+        case BorrowEligibilityStatus::HasUnpaidFine:
+            return "您有未结清的逾期费用 ¥" +
+                   fine::formatYuan(eligibility.unpaidFineCents) +
+                   "，暂时无法借阅，请联系工作人员处理。";
+        case BorrowEligibilityStatus::HasOverdueAndUnpaidFine:
+            return "您有 " + std::to_string(eligibility.overdueCount) +
+                   " 册逾期未还且有未结清逾期费用 ¥" +
+                   fine::formatYuan(eligibility.unpaidFineCents) +
+                   "，暂时无法借阅。";
         case BorrowEligibilityStatus::LimitReached:
             return "已借满，暂时不能借书。";
         case BorrowEligibilityStatus::ReaderNotFound:
@@ -135,6 +169,11 @@ std::string eligibilityText(BorrowEligibilityStatus status) {
             return "暂时不能借书。";
     }
     return "暂时不能借书。";
+}
+
+std::string readerContactText(const Reader& reader) {
+    return contact_util::formatReaderFields(reader.phone, reader.email,
+                                            reader.legacyContact);
 }
 
 }  // namespace
@@ -191,8 +230,9 @@ void ConsoleMenu::printMenu() const {
               << "14. 馆藏信息管理\n"
               << "15. 在借与逾期总览\n"
               << "16. 书籍借阅排行榜\n"
-              << "提示：添加书籍、增加馆藏、添加读者、借书、还书、分类管理或馆藏信息管理\n"
-              << "      修改成功后，数据会自动保存到数据文件，重启程序后仍然有效。\n";
+              << "17. 逾期费用与缴费\n"
+              << "提示：添加书籍、增加馆藏、添加读者、借书、还书、分类管理、馆藏信息管理\n"
+              << "      或缴费登记修改成功后，数据会自动保存到数据文件，重启程序后仍然有效。\n";
 }
 
 void ConsoleMenu::run() {
@@ -200,15 +240,15 @@ void ConsoleMenu::run() {
 
     while (true) {
         printMenu();
-        const auto input = readLine("\n请选择操作编号（1-16）: ");
+        const auto input = readLine("\n请选择操作编号（1-17）: ");
         if (!input.has_value()) {
             std::cout << "\n输入结束，程序退出。\n";
             return;
         }
 
         int choice = 0;
-        if (!parsePositiveInt(*input, choice) || choice < 1 || choice > 16) {
-            std::cout << "无效的选项，请输入 1 到 16 之间的数字。\n";
+        if (!parsePositiveInt(*input, choice) || choice < 1 || choice > 17) {
+            std::cout << "无效的选项，请输入 1 到 17 之间的数字。\n";
             continue;
         }
 
@@ -293,6 +333,12 @@ void ConsoleMenu::run() {
                 break;
             case 16:
                 if (!borrowingRankingFlow()) {
+                    std::cout << "\n输入结束，程序退出。\n";
+                    return;
+                }
+                break;
+            case 17:
+                if (!finesAndPaymentFlow()) {
                     std::cout << "\n输入结束，程序退出。\n";
                     return;
                 }
@@ -590,7 +636,7 @@ void ConsoleMenu::listCategories() const {
     std::cout << "  " << kOverviewName << "：" << all.bookCount
               << " 种书，馆藏 " << all.copyCount << " 册，已借出 "
               << all.borrowedCount << " 册，可借 " << all.availableCount
-              << " 册\n";
+              << " 册，已下架 " << all.withdrawnCount << " 册\n";
     const std::vector<CategorySummary> summaries = library_.categorySummaries();
     for (const CategorySummary& summary : summaries) {
         if (summary.categoryId == kSystemCategoryId) {
@@ -600,7 +646,8 @@ void ConsoleMenu::listCategories() const {
                   << categoryLabelOf(library_, summary.categoryId) << "："
                   << summary.bookCount << " 种书，馆藏 " << summary.copyCount
                   << " 册，已借出 " << summary.borrowedCount << " 册，可借 "
-                  << summary.availableCount << " 册\n";
+                  << summary.availableCount << " 册，已下架 "
+                  << summary.withdrawnCount << " 册\n";
     }
 }
 
@@ -1022,20 +1069,61 @@ bool ConsoleMenu::addReaderFlow() {
     if (!name.has_value()) {
         return false;
     }
+    if (text::isBlank(*name)) {
+        std::cout << "姓名不能为空（或全为空白），未添加。\n";
+        return true;
+    }
+    const auto phoneInput = readLine("手机号（11位、1开头，必填）: ");
+    if (!phoneInput.has_value()) {
+        return false;
+    }
+    std::string phone;
+    switch (contact_util::validatePhone(*phoneInput, &phone)) {
+        case contact_util::FieldValidationStatus::Empty:
+            std::cout << "手机号不能为空（或全为空白），未添加。\n";
+            return true;
+        case contact_util::FieldValidationStatus::Invalid:
+            std::cout << "手机号格式不正确，请输入 11 位以 1 开头的数字（不含空格或 +86），未添加。\n";
+            return true;
+        case contact_util::FieldValidationStatus::Valid:
+            break;
+    }
+
+    const auto emailInput = readLine("邮箱（选填，直接回车不填写）: ");
+    if (!emailInput.has_value()) {
+        return false;
+    }
+    std::string email;
+    if (contact_util::validateEmail(*emailInput, &email) ==
+        contact_util::FieldValidationStatus::Invalid) {
+        std::cout << "邮箱格式不正确，请输入常用 ASCII 邮箱，未添加。\n";
+        return true;
+    }
 
     int readerId = 0;
     Library candidate = library_;
-    switch (candidate.addReader(*name, &readerId)) {
+    switch (candidate.addReader(*name, phone, email, &readerId)) {
         case AddReaderStatus::Ok:
             if (!saveCandidate(candidate)) {
                 return true;
             }
             library_ = std::move(candidate);
             std::cout << "已添加读者，编号 " << readerId << "，姓名："
-                      << text::trim(*name) << "。\n";
+                      << text::trim(*name) << "，"
+                      << contact_util::formatReaderFields(phone, email, "")
+                      << "。\n";
             break;
         case AddReaderStatus::EmptyName:
             std::cout << "姓名不能为空（或全为空白），未添加。\n";
+            break;
+        case AddReaderStatus::EmptyPhone:
+            std::cout << "手机号不能为空（或全为空白），未添加。\n";
+            break;
+        case AddReaderStatus::InvalidPhone:
+            std::cout << "手机号格式不正确，请输入 11 位以 1 开头的数字（不含空格或 +86），未添加。\n";
+            break;
+        case AddReaderStatus::InvalidEmail:
+            std::cout << "邮箱格式不正确，请输入常用 ASCII 邮箱，未添加。\n";
             break;
         case AddReaderStatus::ReaderIdExhausted:
             std::cout << "读者编号已用尽，无法继续添加读者。\n";
@@ -1054,8 +1142,68 @@ void ConsoleMenu::listReaders() const {
 
     std::cout << "共 " << readers.size() << " 位读者：\n";
     for (const Reader& reader : readers) {
-        std::cout << "  [" << reader.id << "] " << reader.name << "\n";
+        std::cout << "  [" << reader.id << "] " << reader.name
+                  << (reader.enabled ? "" : " [已停用]")
+                  << "  | " << readerContactText(reader) << "\n";
     }
+}
+
+bool ConsoleMenu::selectReaderByNameFlow(int& outReaderId) {
+    outReaderId = 0;
+    const auto input = readLine("姓名关键词（输入 0 返回）: ");
+    if (!input.has_value()) {
+        return false;
+    }
+    const std::string keyword = text::trim(*input);
+    if (keyword == "0") {
+        std::cout << "已取消。\n";
+        return true;
+    }
+    if (keyword.empty()) {
+        std::cout << "关键词不能为空。\n";
+        return true;
+    }
+    const std::vector<Reader> matches = library_.searchReadersByName(keyword);
+    if (matches.empty()) {
+        std::cout << "没有找到匹配的读者。\n";
+        return true;
+    }
+    std::cout << "共 " << matches.size() << " 位读者：\n";
+    for (const Reader& reader : matches) {
+        const BorrowEligibility eligibility =
+            library_.borrowEligibility(reader.id, localToday());
+        std::cout << "  [" << reader.id << "] " << reader.name
+                  << "（" << readerContactText(reader)
+                  << "）：当前在借 " << eligibility.activeCount
+                  << " 册（上限 " << kMaxActiveLoans << " 册），逾期 "
+                  << eligibility.overdueCount << " 册，"
+                  << eligibilityText(eligibility) << "\n";
+    }
+    const auto pick = readLine("选择读者编号（输入 0 返回）: ");
+    if (!pick.has_value()) {
+        return false;
+    }
+    const std::string pickValue = text::trim(*pick);
+    if (pickValue == "0") {
+        std::cout << "已取消。\n";
+        return true;
+    }
+    int readerId = 0;
+    if (!parsePositiveInt(pickValue, readerId)) {
+        std::cout << "请输入有效的数字编号。\n";
+        return true;
+    }
+    const bool inResults =
+        std::any_of(matches.begin(), matches.end(),
+                    [readerId](const Reader& reader) {
+                        return reader.id == readerId;
+                    });
+    if (!inResults) {
+        std::cout << "读者编号 " << readerId << " 不在查询结果中。\n";
+        return true;
+    }
+    outReaderId = readerId;
+    return true;
 }
 
 bool ConsoleMenu::findReaderFlow() {
@@ -1097,59 +1245,11 @@ bool ConsoleMenu::findReaderFlow() {
             continue;
         }
         if (choiceValue == "2") {
-            const auto input = readLine("姓名关键词（输入 0 返回）: ");
-            if (!input.has_value()) {
-                return false;
-            }
-            const std::string keyword = text::trim(*input);
-            if (keyword == "0") {
-                std::cout << "已取消。\n";
-                continue;
-            }
-            if (keyword.empty()) {
-                std::cout << "关键词不能为空。\n";
-                continue;
-            }
-            const std::vector<Reader> matches =
-                library_.searchReadersByName(keyword);
-            if (matches.empty()) {
-                std::cout << "没有找到匹配的读者。\n";
-                continue;
-            }
-            std::cout << "共 " << matches.size() << " 位读者：\n";
-            for (const Reader& reader : matches) {
-                const BorrowEligibility eligibility =
-                    library_.borrowEligibility(reader.id, localToday());
-                std::cout << "  [" << reader.id << "] " << reader.name
-                          << "：当前在借 " << eligibility.activeCount
-                          << " 册（上限 " << kMaxActiveLoans << " 册），逾期 "
-                          << eligibility.overdueCount << " 册，"
-                          << eligibilityText(eligibility.status) << "\n";
-            }
-            const auto pick = readLine("选择读者编号（输入 0 返回）: ");
-            if (!pick.has_value()) {
-                return false;
-            }
-            const std::string pickValue = text::trim(*pick);
-            if (pickValue == "0") {
-                std::cout << "已取消。\n";
-                continue;
-            }
             int readerId = 0;
-            if (!parsePositiveInt(pickValue, readerId)) {
-                std::cout << "请输入有效的数字编号。\n";
-                continue;
+            if (!selectReaderByNameFlow(readerId)) {
+                return false;
             }
-            const bool inResults = std::any_of(
-                matches.begin(), matches.end(),
-                [readerId](const Reader& reader) {
-                    return reader.id == readerId;
-                });
-            if (!inResults) {
-                std::cout << "读者编号 " << readerId << " 不在查询结果中。\n";
-                continue;
-            }
-            if (!readerDetailFlow(readerId)) {
+            if (readerId > 0 && !readerDetailFlow(readerId)) {
                 return false;
             }
             continue;
@@ -1166,9 +1266,10 @@ void ConsoleMenu::printReaderSummary(int readerId) const {
     const BorrowEligibility eligibility =
         library_.borrowEligibility(readerId, localToday());
     std::cout << "读者编号 " << reader->id << "，姓名：" << reader->name
+              << "，" << readerContactText(*reader)
               << "，当前在借 " << eligibility.activeCount << " 册（上限 "
               << kMaxActiveLoans << " 册），逾期 " << eligibility.overdueCount
-              << " 册，" << eligibilityText(eligibility.status) << "\n";
+              << " 册，" << eligibilityText(eligibility) << "\n";
 }
 
 void ConsoleMenu::printUnreturnedLoans(int readerId) const {
@@ -1258,8 +1359,9 @@ bool ConsoleMenu::readerDetailFlow(int readerId) {
         std::cout << "1. 归还所选借阅\n";
         std::cout << "2. 续借所选借阅\n";
         std::cout << "3. 查看完整历史\n";
+        std::cout << "4. 补录或修改手机号／邮箱\n";
         std::cout << "0. 返回\n";
-        const auto choice = readLine("请选择操作编号（0-3）: ");
+        const auto choice = readLine("请选择操作编号（0-4）: ");
         if (!choice.has_value()) {
             return false;
         }
@@ -1283,8 +1385,134 @@ bool ConsoleMenu::readerDetailFlow(int readerId) {
             printReaderHistory(readerId);
             continue;
         }
-        std::cout << "请输入 0 到 3 之间的数字。\n";
+        if (choiceValue == "4") {
+            if (!updateReaderContactFlow(readerId)) {
+                return false;
+            }
+            continue;
+        }
+        std::cout << "请输入 0 到 4 之间的数字。\n";
     }
+}
+
+bool ConsoleMenu::updateReaderContactFlow(int readerId) {
+    const Reader* reader = library_.findReader(readerId);
+    if (reader == nullptr) {
+        std::cout << "读者编号 " << readerId << " 不存在。\n";
+        return true;
+    }
+
+    std::cout << "\n-- 补录或修改手机号／邮箱 --\n";
+    std::cout << "当前手机号：" << contact_util::formatPhoneDisplay(reader->phone)
+              << "\n";
+    std::cout << "当前邮箱：" << contact_util::formatEmailDisplay(reader->email)
+              << "\n";
+    if (!reader->legacyContact.empty()) {
+        std::cout << "旧联系资料：" << reader->legacyContact
+                  << "（旧联系资料，待核实）\n";
+    }
+
+    const auto phoneInput = readLine(
+        "新的手机号（11位、1开头，直接回车保留原值，输入 0 取消）: ");
+    if (!phoneInput.has_value()) {
+        return false;
+    }
+    const std::string phoneTrimmed = text::trim(*phoneInput);
+    if (phoneTrimmed == "0") {
+        std::cout << "已取消，未做任何修改。\n";
+        return true;
+    }
+    if (phoneTrimmed == "-") {
+        std::cout << "手机号不能用 - 清空，未做任何修改。\n";
+        return true;
+    }
+    std::string candidatePhone = reader->phone;
+    if (!phoneTrimmed.empty()) {
+        if (contact_util::validatePhone(phoneTrimmed, &candidatePhone) !=
+            contact_util::FieldValidationStatus::Valid) {
+            std::cout << "手机号格式不正确，请输入 11 位以 1 开头的数字（不含空格或 +86），未做任何修改。\n";
+            return true;
+        }
+    }
+
+    const auto emailInput = readLine(
+        "新的邮箱（选填，直接回车保留原值，输入 - 清空，输入 0 取消）: ");
+    if (!emailInput.has_value()) {
+        return false;
+    }
+    const std::string emailTrimmed = text::trim(*emailInput);
+    if (emailTrimmed == "0") {
+        std::cout << "已取消，未做任何修改。\n";
+        return true;
+    }
+    std::string candidateEmail = reader->email;
+    if (emailTrimmed == "-") {
+        candidateEmail.clear();
+    } else if (!emailTrimmed.empty()) {
+        if (contact_util::validateEmail(emailTrimmed, &candidateEmail) !=
+            contact_util::FieldValidationStatus::Valid) {
+            std::cout << "邮箱格式不正确，请输入常用 ASCII 邮箱，未做任何修改。\n";
+            return true;
+        }
+    }
+
+    if (candidatePhone == reader->phone && candidateEmail == reader->email) {
+        std::cout << "手机号与邮箱均未发生变化，数据文件未改变。\n";
+        return true;
+    }
+
+    std::cout << "修改确认：读者编号 " << reader->id << "（" << reader->name
+              << "）\n"
+              << "  手机号：" << contact_util::formatPhoneDisplay(reader->phone)
+              << " -> " << contact_util::formatPhoneDisplay(candidatePhone)
+              << "\n"
+              << "  邮箱：" << contact_util::formatEmailDisplay(reader->email)
+              << " -> " << contact_util::formatEmailDisplay(candidateEmail)
+              << "\n";
+    if (!reader->legacyContact.empty()) {
+        std::cout << "  旧联系资料（继续保留）：" << reader->legacyContact
+                  << "（旧联系资料，待核实）\n";
+    }
+    const auto answer = readLine("确认修改吗？(y/N): ");
+    if (!answer.has_value()) {
+        return false;
+    }
+    if (!confirmed(*answer)) {
+        std::cout << "已取消，未做任何修改。\n";
+        return true;
+    }
+
+    Library candidate = library_;
+    bool changed = false;
+    switch (candidate.updateReaderContact(readerId, candidatePhone,
+                                          candidateEmail, &changed)) {
+        case UpdateReaderContactStatus::Ok:
+            if (!changed) {
+                std::cout << "手机号与邮箱均未发生变化，数据文件未改变。\n";
+                return true;
+            }
+            if (!saveCandidate(candidate)) {
+                return true;
+            }
+            library_ = std::move(candidate);
+            std::cout << "已更新读者编号 " << readerId << " 的联络信息："
+                      << readerContactText(*library_.findReader(readerId))
+                      << "。\n";
+            break;
+        case UpdateReaderContactStatus::NotFound:
+            std::cout << "读者编号 " << readerId << " 不存在。\n";
+            break;
+        case UpdateReaderContactStatus::CannotClearPhone:
+            std::cout << "手机号不能清空，未做任何修改。\n";
+            break;
+        case UpdateReaderContactStatus::InvalidPhone:
+            std::cout << "手机号格式不正确，请输入 11 位以 1 开头的数字（不含空格或 +86），未做任何修改。\n";
+            break;
+        case UpdateReaderContactStatus::InvalidEmail:
+            std::cout << "邮箱格式不正确，请输入常用 ASCII 邮箱，未做任何修改。\n";
+            break;
+    }
+    return true;
 }
 
 bool ConsoleMenu::selectLoanForReturn(int readerId) {
@@ -1352,7 +1580,8 @@ void ConsoleMenu::printBorrowResults(int scopeCategoryId,
     std::cout << "当前范围：" << scopeNameOf(library_, scopeCategoryId)
               << "（书籍 " << scope.bookCount << " 种，馆藏 " << scope.copyCount
               << " 册，已借出 " << scope.borrowedCount << " 册，可借 "
-              << scope.availableCount << " 册）\n";
+              << scope.availableCount << " 册，已下架 "
+              << scope.withdrawnCount << " 册）\n";
     if (!authorKeyword.empty()) {
         std::cout << "搜索条件：作者姓名包含“" << authorKeyword << "”\n";
     } else if (!titleKeyword.empty()) {
@@ -1399,7 +1628,9 @@ bool ConsoleMenu::chooseBorrowScope(int& scopeCategoryId,
         std::cout << "  [" << summary.categoryId << "] "
                   << categoryLabelOf(library_, summary.categoryId) << "："
                   << summary.bookCount << " 种书，馆藏 " << summary.copyCount
-                  << " 册\n";
+                  << " 册，已借出 " << summary.borrowedCount << " 册，可借 "
+                  << summary.availableCount << " 册，已下架 "
+                  << summary.withdrawnCount << " 册\n";
     }
     const auto input = readLine(
         "分类编号（输入 0 取消，切回全部请使用“切回全部”操作）: ");
@@ -1477,8 +1708,13 @@ bool ConsoleMenu::borrowDetailFlow(int scopeCategoryId,
     for (const BookCopy& copy : copies) {
         std::cout << "  " << copyDisplayLine(library_, copy) << "\n";
     }
-    if (library_.copyAvailabilityOf(bookId).available == 0) {
-        std::cout << "  当前暂无可借馆藏，无法确认借阅。\n";
+    const CopyAvailability availability = library_.copyAvailabilityOf(bookId);
+    if (availability.available == 0) {
+        if (availability.withdrawn == availability.total) {
+            std::cout << "  当前全部馆藏已下架，无法确认借阅。\n";
+        } else {
+            std::cout << "  当前暂无可借馆藏，无法确认借阅。\n";
+        }
         return true;
     }
 
@@ -1499,6 +1735,10 @@ bool ConsoleMenu::borrowDetailFlow(int scopeCategoryId,
     const BookCopy* copy = library_.findCopy(copyId);
     if (copy == nullptr || copy->bookId != bookId) {
         std::cout << "馆藏编号 " << copyId << " 不属于该书籍。\n";
+        return true;
+    }
+    if (copy->withdrawn) {
+        std::cout << "馆藏编号 " << copyId << " 已下架，暂不可借阅。\n";
         return true;
     }
     if (library_.isCopyOnLoan(copyId)) {
@@ -1535,6 +1775,11 @@ bool ConsoleMenu::quickBorrowFlow() {
         std::cout << "《" << book->title << "》，";
     }
     std::cout << "馆藏编号 " << copyId;
+    if (copy->withdrawn) {
+        std::cout << " 已下架，暂不可借阅（" << copyMetadataText(*copy)
+                  << "）。\n";
+        return true;
+    }
     if (library_.isCopyOnLoan(copyId)) {
         std::cout << " 已借出且尚未归还（" << copyMetadataText(*copy)
                   << "）。\n";
@@ -1620,8 +1865,18 @@ bool ConsoleMenu::borrowConfirmationFlow(int copyId) {
         case BorrowLoanStatus::ReaderNotFound:
             std::cout << "读者编号 " << readerId << " 不存在，借书失败。\n";
             break;
+        case BorrowLoanStatus::ReaderDisabled: {
+            const BorrowEligibility eligibility =
+                library_.borrowEligibility(readerId, today);
+            std::cout << "读者编号 " << readerId << " " << eligibilityText(eligibility)
+                      << "借书失败。\n";
+            break;
+        }
         case BorrowLoanStatus::CopyNotFound:
             std::cout << "馆藏编号 " << copyId << " 不存在，借书失败。\n";
+            break;
+        case BorrowLoanStatus::CopyWithdrawn:
+            std::cout << "馆藏编号 " << copyId << " 已下架，暂停借出。\n";
             break;
         case BorrowLoanStatus::AlreadyBorrowed:
             std::cout << "馆藏编号 " << copyId << " 已借出且尚未归还，"
@@ -1633,6 +1888,24 @@ bool ConsoleMenu::borrowConfirmationFlow(int copyId) {
             std::cout << "读者编号 " << readerId << " 有 "
                       << eligibility.overdueCount
                       << " 册逾期未还，处于逾期冻结状态，借书失败。\n";
+            break;
+        }
+        case BorrowLoanStatus::HasUnpaidFine: {
+            const BorrowEligibility eligibility =
+                library_.borrowEligibility(readerId, today);
+            std::cout << "您有未结清的逾期费用 ¥"
+                      << fine::formatYuan(eligibility.unpaidFineCents)
+                      << "，暂时无法借阅，请联系工作人员处理。\n";
+            break;
+        }
+        case BorrowLoanStatus::HasOverdueAndUnpaidFine: {
+            const BorrowEligibility eligibility =
+                library_.borrowEligibility(readerId, today);
+            std::cout << "读者编号 " << readerId << " 有 "
+                      << eligibility.overdueCount
+                      << " 册逾期未还且有未结清逾期费用 ¥"
+                      << fine::formatYuan(eligibility.unpaidFineCents)
+                      << "，需还清逾期并结清费用后才能借阅。\n";
             break;
         }
         case BorrowLoanStatus::LimitReached:
@@ -1906,6 +2179,9 @@ bool ConsoleMenu::confirmAndReturnLoan(int loanId) {
         case ReturnLoanStatus::ReturnBeforeRenewal:
             std::cout << "归还日期不能早于续借日期，还书失败。\n";
             break;
+        case ReturnLoanStatus::ReturnBeforePayment:
+            std::cout << "归还日期不能早于本册已登记的最后一次付款日期，还书失败。\n";
+            break;
         case ReturnLoanStatus::InvalidDate:
             std::cout << "归还日期不合法，还书失败。\n";
             break;
@@ -2002,6 +2278,11 @@ bool ConsoleMenu::renewLoanFlow(int readerId) {
             case RenewalEligibilityStatus::AlreadyReturned:
                 std::cout << "该借阅记录已归还，不能续借。\n";
                 break;
+            case RenewalEligibilityStatus::ReaderDisabled:
+                std::cout << "该读者当前已停用，暂停续借（待缴费用 ¥"
+                          << fine::formatYuan(eligibility.unpaidFineCents)
+                          << "，仍可按常归还与结清费用）。\n";
+                break;
             case RenewalEligibilityStatus::RenewalLimitReached:
                 std::cout << "该借阅记录已达到最大续借次数（" << kMaxRenewals
                           << "/" << kMaxRenewals << "），不能再次续借。\n";
@@ -2016,6 +2297,16 @@ bool ConsoleMenu::renewLoanFlow(int readerId) {
             case RenewalEligibilityStatus::ReaderHasOverdue:
                 std::cout << "读者有逾期未还的图书，需先归还全部逾期图书后"
                              "才能续借。\n";
+                break;
+            case RenewalEligibilityStatus::ReaderHasUnpaidFine:
+                std::cout << "您有未结清的逾期费用 ¥"
+                          << fine::formatYuan(eligibility.unpaidFineCents)
+                          << "，暂不能续借，请先在菜单 17 结清费用。\n";
+                break;
+            case RenewalEligibilityStatus::ReaderHasOverdueAndUnpaidFine:
+                std::cout << "读者有逾期未还图书且存在未结清逾期费用 ¥"
+                          << fine::formatYuan(eligibility.unpaidFineCents)
+                          << "，需全部归还并结清费用后才能续借。\n";
                 break;
             case RenewalEligibilityStatus::InvalidDate:
                 std::cout << "续借日期不合法，不能续借。\n";
@@ -2107,12 +2398,20 @@ bool ConsoleMenu::renewLoanFlow(int readerId) {
 }
 
 bool ConsoleMenu::activeLoansOverviewFlow() {
-    bool overdueOnly = false;  // 默认展示“全部未归还”
+    enum class OverviewMode {
+        AllActive,
+        OverdueOnly,
+        OverdueContacts,
+        UnpaidFines,
+    };
+
+    OverviewMode mode = OverviewMode::AllActive;  // 默认展示“全部未归还”
 
     for (;;) {
         const date_util::Date today = localToday();
-        const ActiveLoansOverview overview =
-            library_.activeLoansOverview(today, overdueOnly);
+        const ActiveLoansOverview overview = library_.activeLoansOverview(
+            today, mode == OverviewMode::OverdueOnly ||
+                       mode == OverviewMode::OverdueContacts);
 
         std::cout << "\n-- 在借与逾期总览（只读） --\n";
         if (overview.status != ActiveLoansOverviewStatus::Ok) {
@@ -2120,16 +2419,83 @@ bool ConsoleMenu::activeLoansOverviewFlow() {
             return true;
         }
 
+        const char* scopeLabel = "全部未归还";
+        if (mode == OverviewMode::OverdueOnly) {
+            scopeLabel = "当前逾期";
+        } else if (mode == OverviewMode::OverdueContacts) {
+            scopeLabel = "逾期联系名单";
+        } else if (mode == OverviewMode::UnpaidFines) {
+            scopeLabel = "欠费未结清名单";
+        }
+
         std::cout << "统计日期：" << date_util::format(overview.asOf)
-                  << "  |  当前范围："
-                  << (overdueOnly ? "当前逾期" : "全部未归还") << "\n";
+                  << "  |  当前范围：" << scopeLabel << "\n";
         std::cout << "全库摘要：未归还 " << overview.activeLoanCount
                   << " 册（涉及 " << overview.activeReaderCount
                   << " 位读者），其中逾期 " << overview.overdueLoanCount
                   << " 册（涉及 " << overview.overdueReaderCount
                   << " 位读者）。\n";
 
-        if (overview.items.empty()) {
+        if (mode == OverviewMode::UnpaidFines) {
+            const query::UnpaidFinesOverview unpaid =
+                query::build_unpaid_fines_overview(library_, overview.asOf);
+            if (unpaid.status != query::FineQueryStatus::Ok) {
+                std::cout << "费用查询日期早于已有付款记录或账目异常，无法生成欠费名单。\n";
+            } else if (unpaid.items.empty()) {
+                std::cout << "当前没有欠费未结清的读者。\n";
+            } else {
+                std::cout << "欠费未结清共 " << unpaid.unpaidReaderCount
+                          << " 位读者，合计未结清 ¥"
+                          << fine::formatYuan(unpaid.totalUnpaidCents) << "：\n";
+                for (const query::UnpaidFineReaderItem& entry : unpaid.items) {
+                    const std::string name =
+                        entry.readerName.empty() ? "未知读者" : entry.readerName;
+                    const std::string fields =
+                        contact_util::formatReaderFields(entry.phone,
+                                                         entry.email,
+                                                         entry.legacyContact);
+                    std::cout << "  [" << entry.readerId << "] " << name
+                              << "  | " << fields << "  | 未结清 ¥"
+                              << fine::formatYuan(entry.unpaidCents)
+                              << "  | 当前逾期 " << entry.overdueCount
+                              << " 册\n";
+                }
+            }
+        } else if (mode == OverviewMode::OverdueContacts) {
+            if (overview.overdueContacts.empty()) {
+                if (overview.activeLoanCount == 0) {
+                    std::cout << "当前没有未归还记录。\n";
+                } else {
+                    std::cout << "当前没有逾期未还记录。\n";
+                }
+            } else {
+                std::cout << "逾期联系名单共 "
+                          << overview.overdueContacts.size() << " 位读者：\n";
+                for (const OverdueReaderContactItem& entry :
+                     overview.overdueContacts) {
+                    const std::string name =
+                        entry.readerName.empty() ? "未知读者" : entry.readerName;
+                    const std::string fields =
+                        contact_util::formatReaderFields(entry.phone,
+                                                         entry.email,
+                                                         entry.legacyContact);
+                    const query::ReaderFineSummary fineSummary =
+                        query::build_reader_fine_summary(
+                            library_, entry.readerId, overview.asOf);
+                    std::cout << "  [" << entry.readerId << "] " << name
+                              << "  | " << fields
+                              << "  | 逾期 " << entry.overdueCount
+                              << " 册  | 最早应还 "
+                              << date_util::format(entry.earliestDueOn);
+                    if (fineSummary.status == query::FineQueryStatus::Ok) {
+                        std::cout << "  | 截至今日欠费 ¥"
+                                  << fine::formatYuan(
+                                         fineSummary.totalUnpaidCents);
+                    }
+                    std::cout << "\n";
+                }
+            }
+        } else if (overview.items.empty()) {
             if (overview.activeLoanCount == 0) {
                 std::cout << "当前没有未归还记录。\n";
             } else {
@@ -2162,9 +2528,11 @@ bool ConsoleMenu::activeLoansOverviewFlow() {
         std::cout << "操作：\n"
                   << "1. 切换到“当前逾期”\n"
                   << "2. 切回“全部未归还”\n"
-                  << "3. 刷新\n"
+                  << "3. 切换到“逾期联系名单”\n"
+                  << "4. 切换到“欠费未结清名单”\n"
+                  << "5. 刷新\n"
                   << "0. 返回主菜单\n";
-        const auto input = readLine("请选择操作编号（0-3）: ");
+        const auto input = readLine("请选择操作编号（0-5）: ");
         if (!input.has_value()) {
             return false;
         }
@@ -2173,17 +2541,25 @@ bool ConsoleMenu::activeLoansOverviewFlow() {
             return true;
         }
         if (value == "1") {
-            overdueOnly = true;
+            mode = OverviewMode::OverdueOnly;
             continue;
         }
         if (value == "2") {
-            overdueOnly = false;
+            mode = OverviewMode::AllActive;
             continue;
         }
         if (value == "3") {
+            mode = OverviewMode::OverdueContacts;
             continue;
         }
-        std::cout << "无效的选项，请输入 0 到 3 之间的数字。\n";
+        if (value == "4") {
+            mode = OverviewMode::UnpaidFines;
+            continue;
+        }
+        if (value == "5") {
+            continue;
+        }
+        std::cout << "无效的选项，请输入 0 到 5 之间的数字。\n";
     }
 }
 
@@ -2235,7 +2611,8 @@ bool ConsoleMenu::borrowingRankingFlow() {
                           << " 次  | 当前馆藏状态：总 "
                           << item.availability.total << " 册，已借出 "
                           << item.availability.borrowed << " 册，可借 "
-                          << item.availability.available << " 册"
+                          << item.availability.available << " 册，已下架 "
+                          << item.availability.withdrawn << " 册"
                           << availabilityNote(item.availability) << "\n";
             }
         }
@@ -2270,5 +2647,244 @@ bool ConsoleMenu::borrowingRankingFlow() {
             continue;
         }
         std::cout << "无效的选项，请输入 0 到 4 之间的数字。\n";
+    }
+}
+
+bool ConsoleMenu::finesAndPaymentFlow() {
+    for (;;) {
+        std::cout << "\n-- 逾期费用与缴费 --\n";
+        std::cout << "1. 按读者编号查看与缴费\n";
+        std::cout << "2. 按姓名关键词查找读者\n";
+        std::cout << "0. 返回主菜单\n";
+        const auto choice = readLine("请选择操作编号（0-2）: ");
+        if (!choice.has_value()) {
+            return false;
+        }
+        const std::string value = text::trim(*choice);
+        if (value == "0") {
+            return true;
+        }
+        if (value == "1") {
+            const auto input = readLine("读者编号（输入 0 返回）: ");
+            if (!input.has_value()) {
+                return false;
+            }
+            const std::string idText = text::trim(*input);
+            if (idText == "0") {
+                std::cout << "已取消。\n";
+                continue;
+            }
+            int readerId = 0;
+            if (!parsePositiveInt(idText, readerId)) {
+                std::cout << "请输入有效的数字编号。\n";
+                continue;
+            }
+            if (library_.findReader(readerId) == nullptr) {
+                std::cout << "读者编号 " << readerId << " 不存在。\n";
+                continue;
+            }
+            if (!readerFineDetailFlow(readerId)) {
+                return false;
+            }
+            continue;
+        }
+        if (value == "2") {
+            int readerId = 0;
+            if (!selectReaderByNameFlow(readerId)) {
+                return false;
+            }
+            if (readerId > 0 && !readerFineDetailFlow(readerId)) {
+                return false;
+            }
+            continue;
+        }
+        std::cout << "请输入 0 到 2 之间的数字。\n";
+    }
+}
+
+bool ConsoleMenu::readerFineDetailFlow(int readerId) {
+    for (;;) {
+        const Reader* reader = library_.findReader(readerId);
+        if (reader == nullptr) {
+            std::cout << "读者编号 " << readerId << " 不存在。\n";
+            return true;
+        }
+        const date_util::Date today = localToday();
+        const query::ReaderFineSummary summary =
+            query::build_reader_fine_summary(library_, readerId, today);
+
+        std::cout << "\n-- 读者逾期费用明细 --\n";
+        if (summary.status == query::FineQueryStatus::InvalidDate) {
+            std::cout << "当前系统日期（" << date_util::format(today)
+                      << "）非法或早于已登记的付款/归还日期，无法生成费用明细。\n";
+            return true;
+        }
+        if (summary.status != query::FineQueryStatus::Ok) {
+            std::cout << "费用汇总溢出或账目状态异常，无法展示。\n";
+            return true;
+        }
+
+        const BorrowEligibility eligibility =
+            library_.borrowEligibility(readerId, today);
+        std::cout << "计算日期：" << date_util::format(summary.asOf) << "\n";
+        std::cout << "读者编号 " << reader->id << "，姓名：" << reader->name
+                  << "，" << readerContactText(*reader) << "\n";
+        std::cout << "借阅资格：" << eligibilityText(eligibility) << "\n";
+        std::cout << "费用汇总（每册逾期每天 0.10 元，不封顶）：累计应收 ¥"
+                  << fine::formatYuan(summary.totalAccruedCents)
+                  << "  |  已缴 ¥"
+                  << fine::formatYuan(summary.totalPaidCents)
+                  << "  |  当前未结清 ¥"
+                  << fine::formatYuan(summary.totalUnpaidCents) << "\n";
+
+        if (summary.items.empty()) {
+            std::cout << "暂无关联的借阅计费记录。\n";
+        } else {
+            std::cout << "逐笔借阅费用明细：\n";
+            for (const query::ReaderLoanFineItem& item : summary.items) {
+                const std::string title =
+                    item.bookTitle.empty() ? "未知书籍" : item.bookTitle;
+                std::cout << "  [借阅 " << item.loanId << "] 《" << title
+                          << "》 馆藏编号 " << item.copyId << " | 当前应还 "
+                          << date_util::format(item.dueOn) << " | ";
+                if (item.returnedOn.has_value()) {
+                    std::cout << "已于 " << date_util::format(*item.returnedOn)
+                              << " 归还";
+                } else if (item.overdueCurrently) {
+                    std::cout << "未归还（已逾期）";
+                } else {
+                    std::cout << "未归还";
+                }
+                if (!item.fineApplicable) {
+                    std::cout << " | 启用前已归还，不追收\n";
+                    continue;
+                }
+                std::cout << " | 逾期 " << item.overdueDays << " 天"
+                          << " | 应收 ¥" << fine::formatYuan(item.accruedCents)
+                          << " | 已缴 ¥" << fine::formatYuan(item.paidCents)
+                          << " | 未结清 ¥"
+                          << fine::formatYuan(item.unpaidCents) << "\n";
+            }
+        }
+
+        std::cout << "缴费历史（不可修改或删除）：\n";
+        if (summary.payments.empty()) {
+            std::cout << "  暂无缴费记录。\n";
+        } else {
+            for (const PaymentRecord& payment : summary.payments) {
+                std::cout << "  [缴费 " << payment.id << "] 日期 "
+                          << date_util::format(payment.paidOn) << " | 实收总额 ¥"
+                          << fine::formatYuan(payment.totalCents) << " | 分配：";
+                for (std::size_t idx = 0; idx < payment.allocations.size();
+                     ++idx) {
+                    if (idx > 0) {
+                        std::cout << "；";
+                    }
+                    std::cout << "借阅 " << payment.allocations[idx].loanId
+                              << " -> ¥"
+                              << fine::formatYuan(
+                                     payment.allocations[idx].amountCents);
+                }
+                std::cout << "\n";
+            }
+        }
+
+        if (summary.totalUnpaidCents == 0) {
+            std::cout << "当前无未结清逾期费用，无需缴费。\n";
+        }
+        std::cout << "操作：\n"
+                  << "1. 登记本次全额缴费\n"
+                  << "2. 刷新\n"
+                  << "0. 返回\n";
+        const auto action = readLine("请选择操作编号（0-2）: ");
+        if (!action.has_value()) {
+            return false;
+        }
+        const std::string choice = text::trim(*action);
+        if (choice == "0") {
+            return true;
+        }
+        if (choice == "2") {
+            continue;
+        }
+        if (choice != "1") {
+            std::cout << "请输入 0 到 2 之间的数字。\n";
+            continue;
+        }
+
+        if (summary.totalUnpaidCents == 0) {
+            std::cout << "当前无未结清逾期费用，无需缴费，未创建缴费记录。\n";
+            continue;
+        }
+
+        std::cout << "确认登记全额收款：读者编号 " << reader->id << "（"
+                  << reader->name << "），截至 " << date_util::format(today)
+                  << " 应登记实收金额 ¥"
+                  << fine::formatYuan(summary.totalUnpaidCents) << "。\n";
+        const auto confirm =
+            readLine("请确认工作人员已实际收到该笔费用并登记？(y/N): ");
+        if (!confirm.has_value()) {
+            return false;
+        }
+        if (!confirmed(*confirm)) {
+            std::cout << "已取消缴费登记，未做任何修改。\n";
+            continue;
+        }
+
+        const date_util::Date settleDate = localToday();
+        Library candidate = library_;
+        PaymentRecord recorded;
+        const SettleFinesStatus settleStatus =
+            candidate.settleAllReaderFines(readerId, settleDate, &recorded);
+        if (settleStatus == SettleFinesStatus::Ok &&
+            (date_util::compare(settleDate, today) != 0 ||
+             recorded.totalCents != summary.totalUnpaidCents)) {
+            // 日期变化或核对金额变化时丢弃候选副本，绝不未经再次确认直接写盘或占用编号。
+            std::cout << "当前日期或未结清费用已更新（原确认："
+                      << date_util::format(today) << " ¥"
+                      << fine::formatYuan(summary.totalUnpaidCents)
+                      << "，当前：" << date_util::format(settleDate) << " ¥"
+                      << fine::formatYuan(recorded.totalCents)
+                      << "），本次未登记收款，页面已刷新，请重新确认。\n";
+            continue;
+        }
+        switch (settleStatus) {
+            case SettleFinesStatus::Ok: {
+                if (!saveCandidate(candidate)) {
+                    std::cout << "本笔缴费尚未登记，内存与磁盘均保持原状，"
+                                 "请工作人员核对收款及文件状态后重试。\n";
+                    continue;
+                }
+                library_ = std::move(candidate);
+                std::cout << "缴费登记成功：缴费编号 " << recorded.id
+                          << "，缴费日期 "
+                          << date_util::format(recorded.paidOn)
+                          << "，实收总额 ¥"
+                          << fine::formatYuan(recorded.totalCents) << "。\n";
+                const BorrowEligibility after =
+                    library_.borrowEligibility(readerId, settleDate);
+                if (after.status == BorrowEligibilityStatus::HasOverdue) {
+                    std::cout << "费用已结清至今日，仍有逾期馆藏未归还，暂不能借阅。\n";
+                } else if (after.canBorrow) {
+                    std::cout << "当前无逾期未还且费用已结清，借阅／续借资格已恢复。\n";
+                }
+                break;
+            }
+            case SettleFinesStatus::NoUnpaidFine:
+                std::cout << "重新核对后当前没有未结清费用，无需缴费。\n";
+                break;
+            case SettleFinesStatus::ReaderNotFound:
+                std::cout << "读者编号 " << readerId << " 不存在。\n";
+                return true;
+            case SettleFinesStatus::InvalidDate:
+                std::cout << "当前缴费日期不合法或早于已有记录日期，未登记。\n";
+                break;
+            case SettleFinesStatus::Overflow:
+                std::cout << "费用金额合计超出范围，未登记。\n";
+                break;
+            case SettleFinesStatus::PaymentIdExhausted:
+                std::cout << "缴费编号已用尽，无法继续登记收款。\n";
+                break;
+        }
     }
 }

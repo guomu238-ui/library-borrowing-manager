@@ -15,7 +15,9 @@
 #endif
 #include <windows.h>
 
+#include "util/contact.h"
 #include "util/date.h"
+#include "util/sha256.h"
 #include "util/text.h"
 
 namespace storage {
@@ -23,14 +25,27 @@ namespace storage {
 namespace {
 
 constexpr const char* kFormatId = "library-data";
-// 写入时总是使用新格式；读取时兼容旧版 library-data 1～4。
-constexpr int kFormatVersion = 5;
+// 写入时总是使用新格式；读取时兼容旧版 library-data 1～8。
+constexpr int kFormatVersion = 9;
 constexpr int kLegacyV1FormatVersion = 1;
 constexpr int kLegacyV2FormatVersion = 2;
 constexpr int kLegacyV3FormatVersion = 3;
 constexpr int kLegacyV4FormatVersion = 4;
+constexpr int kLegacyV5FormatVersion = 5;
+constexpr int kLegacyV6FormatVersion = 6;
+constexpr int kLegacyV7FormatVersion = 7;
+constexpr int kLegacyV8FormatVersion = 8;
+// 能力引入版本与当前写入版本分离，避免升级 kFormatVersion 后误伤 v8 的计费与缴费字段。
+constexpr int kPaymentsAndFineApplicableMinVersion = kLegacyV8FormatVersion;
+constexpr int kEntityStatusMinVersion = kFormatVersion;
 constexpr const char* kEndMarker = "end";
 constexpr std::size_t kMaxRecordsPerSection = 1000000;
+
+enum class ReaderFormat {
+    None,             // v1～v5：无联系方式字段
+    V6SingleContact,  // v6：id "name" "contact"
+    V7SplitContacts,  // v7：id "name" "phone" "email" "legacyContact"
+};
 
 enum class LoanRenewalFormat {
     None,      // v1～v3：无续借字段
@@ -228,8 +243,8 @@ bool parse_books_section(const std::vector<std::string>& lines,
 
 bool parse_copies_section(const std::vector<std::string>& lines,
                           std::size_t& index, std::size_t count,
-                          bool hasMetadata, LibrarySnapshot& snapshot,
-                          std::string& error) {
+                          bool hasMetadata, bool hasWithdrawnFlag,
+                          LibrarySnapshot& snapshot, std::string& error) {
     for (std::size_t i = 0; i < count; ++i) {
         if (index >= lines.size()) {
             error = "数据文件不完整：馆藏段在记录结束前被截断。";
@@ -267,6 +282,22 @@ bool parse_copies_section(const std::vector<std::string>& lines,
                 return false;
             }
         }
+        if (hasWithdrawnFlag) {
+            std::string withdrawnToken;
+            if (!(iss >> withdrawnToken)) {
+                error = line_label(index) + "馆藏记录缺少下架状态标志（0 或 1）。";
+                return false;
+            }
+            if (withdrawnToken == "0") {
+                copy.withdrawn = false;
+            } else if (withdrawnToken == "1") {
+                copy.withdrawn = true;
+            } else {
+                error = line_label(index) +
+                        "馆藏下架标志不合法（只允许 0 或 1）：" + withdrawnToken;
+                return false;
+            }
+        }
         std::string extra;
         if (iss >> extra) {
             error = line_label(index) + "馆藏记录后存在多余内容。";
@@ -280,6 +311,7 @@ bool parse_copies_section(const std::vector<std::string>& lines,
 
 bool parse_readers_section(const std::vector<std::string>& lines,
                            std::size_t& index, std::size_t count,
+                           ReaderFormat readerFormat, bool hasEnabledFlag,
                            LibrarySnapshot& snapshot, std::string& error) {
     for (std::size_t i = 0; i < count; ++i) {
         if (index >= lines.size()) {
@@ -290,9 +322,52 @@ bool parse_readers_section(const std::vector<std::string>& lines,
         Reader reader;
         if (!parse_record_id(iss, reader.id) ||
             !parse_record_text(iss, reader.name)) {
-            error = line_label(index) +
-                    "读者记录格式错误（应为：读者编号 \"姓名\"）。";
+            if (readerFormat == ReaderFormat::V7SplitContacts) {
+                error = line_label(index) +
+                        "读者记录格式错误（应为：读者编号 \"姓名\" \"手机号\" \"邮箱\" \"旧联系资料\"）。";
+            } else if (readerFormat == ReaderFormat::V6SingleContact) {
+                error = line_label(index) +
+                        "读者记录格式错误（应为：读者编号 \"姓名\" \"联系方式\"）。";
+            } else {
+                error = line_label(index) +
+                        "读者记录格式错误（应为：读者编号 \"姓名\"）。";
+            }
             return false;
+        }
+        if (readerFormat == ReaderFormat::V6SingleContact) {
+            std::string rawContact;
+            if (!parse_record_text(iss, rawContact)) {
+                error = line_label(index) +
+                        "读者记录联系方式格式错误（应为加双引号的文本）。";
+                return false;
+            }
+            contact_util::classifyLegacyContact(rawContact, reader.phone,
+                                                reader.email,
+                                                reader.legacyContact);
+        } else if (readerFormat == ReaderFormat::V7SplitContacts) {
+            if (!parse_record_text(iss, reader.phone) ||
+                !parse_record_text(iss, reader.email) ||
+                !parse_record_text(iss, reader.legacyContact)) {
+                error = line_label(index) +
+                        "读者记录格式错误（应为：读者编号 \"姓名\" \"手机号\" \"邮箱\" \"旧联系资料\"）。";
+                return false;
+            }
+        }
+        if (hasEnabledFlag) {
+            std::string enabledToken;
+            if (!(iss >> enabledToken)) {
+                error = line_label(index) + "读者记录缺少启用状态标志（0 或 1）。";
+                return false;
+            }
+            if (enabledToken == "0") {
+                reader.enabled = false;
+            } else if (enabledToken == "1") {
+                reader.enabled = true;
+            } else {
+                error = line_label(index) +
+                        "读者启用标志不合法（只允许 0 或 1）：" + enabledToken;
+                return false;
+            }
         }
         std::string extra;
         if (iss >> extra) {
@@ -308,7 +383,8 @@ bool parse_readers_section(const std::vector<std::string>& lines,
 bool parse_loans_section(const std::vector<std::string>& lines,
                          std::size_t& index, std::size_t count,
                          LoanRenewalFormat renewalFormat,
-                         LibrarySnapshot& snapshot, std::string& error) {
+                         bool hasFineApplicable, LibrarySnapshot& snapshot,
+                         std::string& error) {
     for (std::size_t i = 0; i < count; ++i) {
         if (index >= lines.size()) {
             error = "数据文件不完整：借阅记录段在记录结束前被截断。";
@@ -345,6 +421,8 @@ bool parse_loans_section(const std::vector<std::string>& lines,
                 error = line_label(index) + "借阅记录后存在多余内容。";
                 return false;
             }
+            // v1～v3 迁移规则：启用前已归还历史不追收，尚未归还记录正常计费。
+            loan.fineApplicable = !loan.returnedOn.has_value();
             snapshot.loans.push_back(loan);
             ++index;
             continue;
@@ -405,12 +483,13 @@ bool parse_loans_section(const std::vector<std::string>& lines,
                 }
                 loan.renewals.push_back(renewal);
             }
+            loan.fineApplicable = !loan.returnedOn.has_value();
             snapshot.loans.push_back(loan);
             ++index;
             continue;
         }
 
-        // v5：事件数量（0～kMaxRenewals），后接每条事件的三个日期；0 后不写占位。
+        // v5～v8：事件数量（0～kMaxRenewals），后接每条事件的三个日期；0 后不写占位。
         std::string countToken;
         if (!(iss >> countToken)) {
             error = line_label(index) + "借阅记录缺少续借事件数量字段。";
@@ -456,6 +535,27 @@ bool parse_loans_section(const std::vector<std::string>& lines,
             }
             loan.renewals.push_back(renewal);
         }
+
+        if (hasFineApplicable) {
+            std::string fineToken;
+            if (!(iss >> fineToken)) {
+                error = line_label(index) + "借阅记录缺少历史计费标志字段（0 或 1）。";
+                return false;
+            }
+            if (fineToken == "0") {
+                loan.fineApplicable = false;
+            } else if (fineToken == "1") {
+                loan.fineApplicable = true;
+            } else {
+                error = line_label(index) +
+                        "历史计费标志不合法（只允许 0 或 1）：" + fineToken;
+                return false;
+            }
+        } else {
+            // v5～v7 迁移规则：启用前已归还历史不追收，尚未归还记录正常计费。
+            loan.fineApplicable = !loan.returnedOn.has_value();
+        }
+
         std::string extra;
         if (iss >> extra) {
             error = line_label(index) + "借阅记录后存在多余内容。";
@@ -467,8 +567,125 @@ bool parse_loans_section(const std::vector<std::string>& lines,
     return true;
 }
 
+bool parse_strict_positive_int64(const std::string& token,
+                                 std::int64_t& out) noexcept {
+    if (token.empty()) {
+        return false;
+    }
+    constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+    std::int64_t value = 0;
+    for (char ch : token) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        const int digit = ch - '0';
+        if (value > (kMax - digit) / 10) {
+            return false;
+        }
+        value = value * 10 + digit;
+    }
+    if (value <= 0) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+bool parse_strict_positive_size(const std::string& token,
+                                std::size_t& out) noexcept {
+    std::int64_t v = 0;
+    if (!parse_strict_positive_int64(token, v)) {
+        return false;
+    }
+    if (static_cast<unsigned long long>(v) > kMaxRecordsPerSection) {
+        return false;
+    }
+    out = static_cast<std::size_t>(v);
+    return true;
+}
+
+bool parse_payments_section(const std::vector<std::string>& lines,
+                            std::size_t& index, std::size_t count,
+                            LibrarySnapshot& snapshot, std::string& error) {
+    for (std::size_t i = 0; i < count; ++i) {
+        if (index >= lines.size()) {
+            error = "数据文件不完整：缴费记录段在记录结束前被截断。";
+            return false;
+        }
+        std::istringstream iss(lines[index]);
+        PaymentRecord payment;
+        std::string readerToken;
+        std::string totalToken;
+        std::string allocCountToken;
+        if (!parse_record_id(iss, payment.id) || !(iss >> readerToken) ||
+            !parse_record_date(iss, payment.paidOn) || !(iss >> totalToken) ||
+            !(iss >> allocCountToken)) {
+            error = line_label(index) +
+                    "缴费记录格式错误（应为：缴费编号 读者编号 缴费日期 总金额分 分配条数）。";
+            return false;
+        }
+        std::int64_t parsedReader = 0;
+        if (!parse_strict_positive_int64(readerToken, parsedReader) ||
+            parsedReader > std::numeric_limits<int>::max()) {
+            error = line_label(index) + "缴费记录读者编号不合法：" + readerToken;
+            return false;
+        }
+        payment.readerId = static_cast<int>(parsedReader);
+        if (!parse_strict_positive_int64(totalToken, payment.totalCents)) {
+            error = line_label(index) + "缴费总金额不合法（须为正整数分）：" +
+                    totalToken;
+            return false;
+        }
+        std::size_t allocCount = 0;
+        if (!parse_strict_positive_size(allocCountToken, allocCount)) {
+            error = line_label(index) + "缴费分配条数不合法：" + allocCountToken;
+            return false;
+        }
+        std::string extra;
+        if (iss >> extra) {
+            error = line_label(index) + "缴费记录头后存在多余内容。";
+            return false;
+        }
+        ++index;
+
+        payment.allocations.reserve(allocCount);
+        for (std::size_t a = 0; a < allocCount; ++a) {
+            if (index >= lines.size()) {
+                error = "数据文件不完整：缴费分配明细在结束前被截断。";
+                return false;
+            }
+            std::istringstream aiss(lines[index]);
+            PaymentAllocation alloc;
+            std::string amountToken;
+            if (!parse_record_id(aiss, alloc.loanId) ||
+                !(aiss >> amountToken)) {
+                error = line_label(index) +
+                        "缴费分配明细格式错误（应为：借阅编号 分配金额分）。";
+                return false;
+            }
+            if (!parse_strict_positive_int64(amountToken, alloc.amountCents)) {
+                error = line_label(index) +
+                        "缴费分配金额不合法（须为正整数分）：" + amountToken;
+                return false;
+            }
+            std::string allocExtra;
+            if (aiss >> allocExtra) {
+                error = line_label(index) + "缴费分配明细后存在多余内容。";
+                return false;
+            }
+            payment.allocations.push_back(alloc);
+            ++index;
+        }
+        snapshot.payments.push_back(std::move(payment));
+    }
+    return true;
+}
+
 bool parse_library_text(const std::string& content, LibrarySnapshot& snapshot,
-                        std::string& error) {
+                        std::string& error, int* outVersion = nullptr) {
+    if (outVersion != nullptr) {
+        *outVersion = 0;
+    }
     std::vector<std::string> lines = split_lines(content);
     if (lines.size() == 1 && lines.front().empty()) {
         error = "数据文件为空。";
@@ -487,7 +704,7 @@ bool parse_library_text(const std::string& content, LibrarySnapshot& snapshot,
     int version = 0;
     if (!(headerStream >> formatId >> version) || formatId != kFormatId) {
         error = line_label(index) +
-                "缺少格式标识，应为「library-data 5」（可能不是本程序的 "
+                "缺少格式标识，应为「library-data 9」（可能不是本程序的 "
                 "UTF-8 数据文件）。";
         return false;
     }
@@ -496,24 +713,43 @@ bool parse_library_text(const std::string& content, LibrarySnapshot& snapshot,
         error = line_label(index) + "格式标识行存在多余内容。";
         return false;
     }
-    if (version != kFormatVersion && version != kLegacyV4FormatVersion &&
+    if (version != kFormatVersion &&
+        version != kLegacyV8FormatVersion &&
+        version != kLegacyV7FormatVersion &&
+        version != kLegacyV6FormatVersion &&
+        version != kLegacyV5FormatVersion &&
+        version != kLegacyV4FormatVersion &&
         version != kLegacyV3FormatVersion &&
         version != kLegacyV2FormatVersion &&
         version != kLegacyV1FormatVersion) {
         error = line_label(index) +
-                "不支持的数据格式版本（当前支持 library-data 5，可读取 "
-                "library-data 1、2、3、4）：" +
+                "不支持的数据格式版本（当前支持 library-data 9，可读取 "
+                "library-data 1～8）：" +
                 lines[index];
         return false;
     }
+    if (outVersion != nullptr) {
+        *outVersion = version;
+    }
     const bool hasCategories = version >= kLegacyV2FormatVersion;
     const bool hasCopyMetadata = version >= kLegacyV3FormatVersion;
+    const bool hasCopyStatus = version >= kEntityStatusMinVersion;
+    const bool hasReaderStatus = version >= kEntityStatusMinVersion;
+    ReaderFormat readerFormat = ReaderFormat::None;
+    if (version == kLegacyV6FormatVersion) {
+        readerFormat = ReaderFormat::V6SingleContact;
+    } else if (version >= kLegacyV7FormatVersion) {
+        readerFormat = ReaderFormat::V7SplitContacts;
+    }
     LoanRenewalFormat renewalFormat = LoanRenewalFormat::None;
     if (version == kLegacyV4FormatVersion) {
         renewalFormat = LoanRenewalFormat::V4Single;
-    } else if (version >= kFormatVersion) {
+    } else if (version >= kLegacyV5FormatVersion) {
         renewalFormat = LoanRenewalFormat::V5List;
     }
+    const bool hasFineApplicable =
+        version >= kPaymentsAndFineApplicableMinVersion;
+    const bool hasPayments = version >= kPaymentsAndFineApplicableMinVersion;
     snapshot.legacyV1 = version == kLegacyV1FormatVersion;
     ++index;
 
@@ -530,18 +766,25 @@ bool parse_library_text(const std::string& content, LibrarySnapshot& snapshot,
         return false;
     }
     if (!read_section_header(lines, index, "copies", count, error) ||
-        !parse_copies_section(lines, index, count, hasCopyMetadata, snapshot,
-                              error)) {
+        !parse_copies_section(lines, index, count, hasCopyMetadata,
+                              hasCopyStatus, snapshot, error)) {
         return false;
     }
     if (!read_section_header(lines, index, "readers", count, error) ||
-        !parse_readers_section(lines, index, count, snapshot, error)) {
+        !parse_readers_section(lines, index, count, readerFormat,
+                               hasReaderStatus, snapshot, error)) {
         return false;
     }
     if (!read_section_header(lines, index, "loans", count, error) ||
-        !parse_loans_section(lines, index, count, renewalFormat, snapshot,
-                             error)) {
+        !parse_loans_section(lines, index, count, renewalFormat,
+                             hasFineApplicable, snapshot, error)) {
         return false;
+    }
+    if (hasPayments) {
+        if (!read_section_header(lines, index, "payments", count, error) ||
+            !parse_payments_section(lines, index, count, snapshot, error)) {
+            return false;
+        }
     }
 
     if (index >= lines.size()) {
@@ -586,12 +829,16 @@ std::string build_content(const Library& library) {
             << (copy.receivedOn.has_value()
                     ? date_util::format(*copy.receivedOn)
                     : std::string("-"))
-            << ' ' << std::quoted(copy.location) << '\n';
+            << ' ' << std::quoted(copy.location) << ' '
+            << (copy.withdrawn ? 1 : 0) << '\n';
     }
 
     out << "readers " << library.readers().size() << '\n';
     for (const Reader& reader : library.readers()) {
-        out << reader.id << ' ' << std::quoted(reader.name) << '\n';
+        out << reader.id << ' ' << std::quoted(reader.name) << ' '
+            << std::quoted(reader.phone) << ' ' << std::quoted(reader.email)
+            << ' ' << std::quoted(reader.legacyContact) << ' '
+            << (reader.enabled ? 1 : 0) << '\n';
     }
 
     out << "loans " << library.loans().size() << '\n';
@@ -608,7 +855,17 @@ std::string build_content(const Library& library) {
                 << date_util::format(renewal.previousDueOn) << ' '
                 << date_util::format(renewal.newDueOn);
         }
-        out << '\n';
+        out << ' ' << (loan.fineApplicable ? 1 : 0) << '\n';
+    }
+
+    out << "payments " << library.payments().size() << '\n';
+    for (const PaymentRecord& payment : library.payments()) {
+        out << payment.id << ' ' << payment.readerId << ' '
+            << date_util::format(payment.paidOn) << ' ' << payment.totalCents
+            << ' ' << payment.allocations.size() << '\n';
+        for (const PaymentAllocation& alloc : payment.allocations) {
+            out << alloc.loanId << ' ' << alloc.amountCents << '\n';
+        }
     }
 
     out << kEndMarker << '\n';
@@ -655,9 +912,59 @@ std::string path_to_utf8(const std::filesystem::path& path) {
     return path.u8string();
 }
 
-LoadOutcome load_library(const std::filesystem::path& file, Library& target) {
-    LoadOutcome outcome;
+bool read_raw_file(const std::filesystem::path& file,
+                   std::string& bytesOut,
+                   std::string& sha256Out,
+                   std::string& error) {
+    bytesOut.clear();
+    sha256Out.clear();
+    error.clear();
+    if (!read_file_bytes(file, bytesOut, error)) {
+        return false;
+    }
+    sha256Out = sha256::hexDigest(bytesOut);
+    return true;
+}
 
+bool save_raw_bytes_atomic(const std::filesystem::path& file,
+                           const std::string& bytes,
+                           std::string& error) {
+    error.clear();
+
+    const std::filesystem::path parent = file.parent_path();
+    if (!parent.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(parent, ec);
+        if (ec) {
+            error = "无法创建数据目录：" + path_to_utf8(parent);
+            return false;
+        }
+    }
+
+    std::filesystem::path temporary = file;
+    temporary += ".tmp";
+
+    if (!write_file_contents(temporary, bytes, error)) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        return false;
+    }
+
+    if (MoveFileExW(temporary.c_str(), file.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+        const DWORD code = GetLastError();
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        error = "替换数据文件失败（Windows 错误码 " +
+                std::to_string(static_cast<unsigned long>(code)) + "）：" +
+                path_to_utf8(file);
+        return false;
+    }
+    return true;
+}
+
+FileInspectOutcome inspect_library_file(const std::filesystem::path& file) {
+    FileInspectOutcome outcome;
     std::error_code existsError;
     const bool exists = std::filesystem::exists(file, existsError);
     if (existsError) {
@@ -665,35 +972,68 @@ LoadOutcome load_library(const std::filesystem::path& file, Library& target) {
         return outcome;
     }
     if (!exists) {
-        outcome.fileMissing = true;
         return outcome;
     }
+    std::error_code typeError;
+    if (!std::filesystem::is_regular_file(file, typeError) || typeError) {
+        outcome.exists = true;
+        outcome.error = "目标路径不是普通数据文件：" + path_to_utf8(file);
+        return outcome;
+    }
+    outcome.exists = true;
 
     std::string bytes;
-    std::string error;
-    if (!read_file_bytes(file, bytes, error)) {
-        outcome.error = error;
+    std::string sha;
+    std::string readErr;
+    if (!read_raw_file(file, bytes, sha, readErr)) {
+        outcome.error = readErr;
         return outcome;
     }
+    outcome.sizeBytes = bytes.size();
+    outcome.sha256 = sha;
+
     if (text::trim(bytes).empty()) {
         outcome.error = "数据文件为空。";
         return outcome;
     }
 
     LibrarySnapshot snapshot;
-    if (!parse_library_text(bytes, snapshot, error)) {
-        outcome.error = error;
+    int version = 0;
+    std::string parseErr;
+    if (!parse_library_text(bytes, snapshot, parseErr, &version)) {
+        outcome.formatVersion = version;
+        outcome.error = parseErr;
         return outcome;
     }
+    outcome.formatVersion = version;
 
-    // 先恢复到候选对象；只有全部业务校验通过，才替换调用方的 Library。
     Library candidate;
     std::string validationError;
     if (!candidate.restoreFromSnapshot(snapshot, validationError)) {
         outcome.error = "数据文件内容不合法：" + validationError;
         return outcome;
     }
-    target = std::move(candidate);
+    outcome.library = std::move(candidate);
+    outcome.ok = true;
+    return outcome;
+}
+
+LoadOutcome load_library(const std::filesystem::path& file, Library& target) {
+    LoadOutcome outcome;
+    FileInspectOutcome inspected = inspect_library_file(file);
+    if (!inspected.exists) {
+        if (!inspected.error.empty()) {
+            outcome.error = inspected.error;
+            return outcome;
+        }
+        outcome.fileMissing = true;
+        return outcome;
+    }
+    if (!inspected.ok) {
+        outcome.error = inspected.error;
+        return outcome;
+    }
+    target = std::move(inspected.library);
     outcome.ok = true;
     return outcome;
 }
@@ -712,38 +1052,24 @@ bool save_library(const std::filesystem::path& file, const Library& library,
         }
     }
 
-    std::filesystem::path temporary = file;
-    temporary += ".tmp";
-
     if (failurePoint == SaveFailurePoint::Write) {
         error = "模拟写入临时文件失败（验证注入）。";
         return false;
     }
 
-    if (!write_file_contents(temporary, build_content(library), error)) {
-        std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
-        return false;
-    }
-
+    const std::string content = build_content(library);
     if (failurePoint == SaveFailurePoint::Replace) {
-        std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
+        std::filesystem::path temporary = file;
+        temporary += ".tmp";
+        if (write_file_contents(temporary, content, error)) {
+            std::error_code ignored;
+            std::filesystem::remove(temporary, ignored);
+        }
         error = "模拟最终替换数据文件失败（验证注入）。";
         return false;
     }
 
-    if (MoveFileExW(temporary.c_str(), file.c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
-        const DWORD code = GetLastError();
-        std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
-        error = "替换数据文件失败（Windows 错误码 " +
-                std::to_string(static_cast<unsigned long>(code)) + "）：" +
-                path_to_utf8(file);
-        return false;
-    }
-    return true;
+    return save_raw_bytes_atomic(file, content, error);
 }
 
 }  // namespace storage

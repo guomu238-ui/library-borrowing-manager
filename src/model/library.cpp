@@ -8,6 +8,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "model/fine.h"
+#include "util/contact.h"
 #include "util/text.h"
 
 Library::Library() { initializeDefaultCategories(); }
@@ -78,6 +80,64 @@ AddBookStatus Library::addBook(const std::string& rawTitle,
     return AddBookStatus::Ok;
 }
 
+UpdateBookInfoStatus Library::updateBookInfo(int bookId,
+                                             const std::string& rawTitle,
+                                             const std::string& rawAuthor,
+                                             const std::string& rawIsbn,
+                                             int categoryId,
+                                             bool* changed) {
+    if (changed != nullptr) {
+        *changed = false;
+    }
+    Book* target = nullptr;
+    for (Book& book : books_) {
+        if (book.id == bookId) {
+            target = &book;
+            break;
+        }
+    }
+    if (target == nullptr) {
+        return UpdateBookInfoStatus::NotFound;
+    }
+
+    const std::string title = text::trim(rawTitle);
+    const std::string author = text::trim(rawAuthor);
+    const std::string isbn = text::trim(rawIsbn);
+    if (title.empty()) {
+        return UpdateBookInfoStatus::EmptyTitle;
+    }
+    if (author.empty()) {
+        return UpdateBookInfoStatus::EmptyAuthor;
+    }
+    if (isbn.empty()) {
+        return UpdateBookInfoStatus::EmptyIsbn;
+    }
+    const bool duplicateIsbn = std::any_of(
+        books_.begin(), books_.end(),
+        [bookId, &isbn](const Book& other) {
+            return other.id != bookId && other.isbn == isbn;
+        });
+    if (duplicateIsbn) {
+        return UpdateBookInfoStatus::DuplicateIsbn;
+    }
+    if (findCategory(categoryId) == nullptr) {
+        return UpdateBookInfoStatus::CategoryNotFound;
+    }
+
+    if (target->title == title && target->author == author &&
+        target->isbn == isbn && target->categoryId == categoryId) {
+        return UpdateBookInfoStatus::Ok;
+    }
+    target->title = title;
+    target->author = author;
+    target->isbn = isbn;
+    target->categoryId = categoryId;
+    if (changed != nullptr) {
+        *changed = true;
+    }
+    return UpdateBookInfoStatus::Ok;
+}
+
 AddCopyStatus Library::addCopy(int bookId, int* outCopyId) {
     // 兼容入口：创建的副本入库日期与存放位置均未知。
     return addCopy(bookId, std::nullopt, std::string(), outCopyId);
@@ -145,11 +205,52 @@ UpdateCopyInfoStatus Library::updateCopyInfo(
     return UpdateCopyInfoStatus::NotFound;
 }
 
+SetCopyWithdrawnStatus Library::setCopyWithdrawn(int copyId,
+                                                 bool withdrawn,
+                                                 bool* changed) {
+    if (changed != nullptr) {
+        *changed = false;
+    }
+    for (BookCopy& copy : copies_) {
+        if (copy.id != copyId) {
+            continue;
+        }
+        if (withdrawn && isCopyOnLoan(copyId)) {
+            return SetCopyWithdrawnStatus::CopyOnLoan;
+        }
+        if (copy.withdrawn == withdrawn) {
+            return SetCopyWithdrawnStatus::Ok;
+        }
+        copy.withdrawn = withdrawn;
+        if (changed != nullptr) {
+            *changed = true;
+        }
+        return SetCopyWithdrawnStatus::Ok;
+    }
+    return SetCopyWithdrawnStatus::NotFound;
+}
+
 AddReaderStatus Library::addReader(const std::string& rawName,
+                                   const std::string& rawPhone,
+                                   const std::string& rawEmail,
                                    int* outReaderId) {
     const std::string name = text::trim(rawName);
     if (name.empty()) {
         return AddReaderStatus::EmptyName;
+    }
+    std::string phone;
+    switch (contact_util::validatePhone(rawPhone, &phone)) {
+        case contact_util::FieldValidationStatus::Empty:
+            return AddReaderStatus::EmptyPhone;
+        case contact_util::FieldValidationStatus::Invalid:
+            return AddReaderStatus::InvalidPhone;
+        case contact_util::FieldValidationStatus::Valid:
+            break;
+    }
+    std::string email;
+    if (contact_util::validateEmail(rawEmail, &email) ==
+        contact_util::FieldValidationStatus::Invalid) {
+        return AddReaderStatus::InvalidEmail;
     }
     if (nextReaderId_ > kMaxId) {
         return AddReaderStatus::ReaderIdExhausted;
@@ -159,12 +260,115 @@ AddReaderStatus Library::addReader(const std::string& rawName,
     reader.id = static_cast<int>(nextReaderId_);
     ++nextReaderId_;
     reader.name = name;
+    reader.phone = phone;
+    reader.email = email;
     readers_.push_back(reader);
 
     if (outReaderId != nullptr) {
         *outReaderId = reader.id;
     }
     return AddReaderStatus::Ok;
+}
+
+RenameReaderStatus Library::updateReaderName(int readerId,
+                                             const std::string& rawName,
+                                             bool* changed) {
+    if (changed != nullptr) {
+        *changed = false;
+    }
+    Reader* target = nullptr;
+    for (Reader& reader : readers_) {
+        if (reader.id == readerId) {
+            target = &reader;
+            break;
+        }
+    }
+    if (target == nullptr) {
+        return RenameReaderStatus::NotFound;
+    }
+    const std::string normalizedName = text::trim(rawName);
+    if (normalizedName.empty()) {
+        return RenameReaderStatus::EmptyName;
+    }
+    if (target->name == normalizedName) {
+        return RenameReaderStatus::Ok;
+    }
+    target->name = normalizedName;
+    if (changed != nullptr) {
+        *changed = true;
+    }
+    return RenameReaderStatus::Ok;
+}
+
+SetReaderEnabledStatus Library::setReaderEnabled(int readerId,
+                                                 bool enabled,
+                                                 bool* changed) {
+    if (changed != nullptr) {
+        *changed = false;
+    }
+    for (Reader& reader : readers_) {
+        if (reader.id != readerId) {
+            continue;
+        }
+        if (reader.enabled == enabled) {
+            return SetReaderEnabledStatus::Ok;
+        }
+        reader.enabled = enabled;
+        if (changed != nullptr) {
+            *changed = true;
+        }
+        return SetReaderEnabledStatus::Ok;
+    }
+    return SetReaderEnabledStatus::NotFound;
+}
+
+UpdateReaderContactStatus Library::updateReaderContact(
+    int readerId,
+    const std::string& rawPhone,
+    const std::string& rawEmail,
+    bool* changed) {
+    if (changed != nullptr) {
+        *changed = false;
+    }
+    Reader* target = nullptr;
+    for (Reader& reader : readers_) {
+        if (reader.id == readerId) {
+            target = &reader;
+            break;
+        }
+    }
+    if (target == nullptr) {
+        return UpdateReaderContactStatus::NotFound;
+    }
+
+    std::string phone;
+    const contact_util::FieldValidationStatus phoneStatus =
+        contact_util::validatePhone(rawPhone, &phone);
+    if (phoneStatus == contact_util::FieldValidationStatus::Invalid) {
+        return UpdateReaderContactStatus::InvalidPhone;
+    }
+    if (phoneStatus == contact_util::FieldValidationStatus::Empty &&
+        !target->phone.empty()) {
+        return UpdateReaderContactStatus::CannotClearPhone;
+    }
+
+    std::string email;
+    if (contact_util::validateEmail(rawEmail, &email) ==
+        contact_util::FieldValidationStatus::Invalid) {
+        return UpdateReaderContactStatus::InvalidEmail;
+    }
+
+    // 任一字段校验失败已在上面提前返回；此处两字段整体比较并整体提交，
+    // legacyContact 作为旧兼容备注保持原样不默默删除。
+    if (target->phone == phone && target->email == email) {
+        return UpdateReaderContactStatus::Ok;
+    }
+    target->phone = phone;
+    target->email = email;
+    if (changed != nullptr) {
+        *changed = true;
+    }
+    return UpdateReaderContactStatus::Ok;
 }
 
 const Category* Library::findCategory(int categoryId) const noexcept {
@@ -331,6 +535,7 @@ std::vector<CategorySummary> Library::categorySummaries() const {
             summary.copyCount += availability.total;
             summary.borrowedCount += availability.borrowed;
             summary.availableCount += availability.available;
+            summary.withdrawnCount += availability.withdrawn;
         }
         summaries.push_back(std::move(summary));
     }
@@ -346,11 +551,14 @@ CatalogSummary Library::catalogSummary() const {
     summary.bookCount = books_.size();
     for (const BookCopy& copy : copies_) {
         ++summary.copyCount;
-        if (isCopyOnLoan(copy.id)) {
+        if (copy.withdrawn) {
+            ++summary.withdrawnCount;
+        } else if (isCopyOnLoan(copy.id)) {
             ++summary.borrowedCount;
         }
     }
-    summary.availableCount = summary.copyCount - summary.borrowedCount;
+    summary.availableCount =
+        summary.copyCount - summary.borrowedCount - summary.withdrawnCount;
     return summary;
 }
 
@@ -507,7 +715,7 @@ ActiveLoansOverview Library::activeLoansOverview(const date_util::Date& today,
     }
 
     std::unordered_set<int> activeReaders;
-    std::unordered_set<int> overdueReaders;
+    std::unordered_map<int, OverdueReaderContactItem> overdueContactsByReader;
 
     for (const Loan& loan : loans_) {
         if (loan.returnedOn.has_value()) {
@@ -518,7 +726,28 @@ ActiveLoansOverview Library::activeLoansOverview(const date_util::Date& today,
         activeReaders.insert(loan.readerId);
         if (overdue) {
             ++overview.overdueLoanCount;
-            overdueReaders.insert(loan.readerId);
+            auto contactIt = overdueContactsByReader.find(loan.readerId);
+            if (contactIt == overdueContactsByReader.end()) {
+                OverdueReaderContactItem contactItem;
+                contactItem.readerId = loan.readerId;
+                const auto readerIt = readerIndex.find(loan.readerId);
+                if (readerIt != readerIndex.end()) {
+                    contactItem.readerName = readerIt->second->name;
+                    contactItem.phone = readerIt->second->phone;
+                    contactItem.email = readerIt->second->email;
+                    contactItem.legacyContact = readerIt->second->legacyContact;
+                }
+                contactItem.overdueCount = 1;
+                contactItem.earliestDueOn = loan.dueOn;
+                overdueContactsByReader.emplace(loan.readerId,
+                                                std::move(contactItem));
+            } else {
+                ++contactIt->second.overdueCount;
+                if (date_util::compare(loan.dueOn,
+                                       contactIt->second.earliestDueOn) < 0) {
+                    contactIt->second.earliestDueOn = loan.dueOn;
+                }
+            }
         }
         if (overdueOnly && !overdue) {
             continue;
@@ -558,10 +787,25 @@ ActiveLoansOverview Library::activeLoansOverview(const date_util::Date& today,
                   return left.loanId < right.loanId;
               });
 
+    overview.overdueContacts.reserve(overdueContactsByReader.size());
+    for (auto& entry : overdueContactsByReader) {
+        overview.overdueContacts.push_back(std::move(entry.second));
+    }
+    std::sort(overview.overdueContacts.begin(), overview.overdueContacts.end(),
+              [](const OverdueReaderContactItem& left,
+                 const OverdueReaderContactItem& right) {
+                  const int cmp = date_util::compare(left.earliestDueOn,
+                                                     right.earliestDueOn);
+                  if (cmp != 0) {
+                      return cmp < 0;
+                  }
+                  return left.readerId < right.readerId;
+              });
+
     overview.status = ActiveLoansOverviewStatus::Ok;
     overview.asOf = today;
     overview.activeReaderCount = activeReaders.size();
-    overview.overdueReaderCount = overdueReaders.size();
+    overview.overdueReaderCount = overview.overdueContacts.size();
     return overview;
 }
 
@@ -590,11 +834,14 @@ CopyAvailability Library::copyAvailabilityOf(int bookId) const {
             continue;
         }
         ++availability.total;
-        if (isCopyOnLoan(copy.id)) {
+        if (copy.withdrawn) {
+            ++availability.withdrawn;
+        } else if (isCopyOnLoan(copy.id)) {
             ++availability.borrowed;
         }
     }
-    availability.available = availability.total - availability.borrowed;
+    availability.available =
+        availability.total - availability.borrowed - availability.withdrawn;
     return availability;
 }
 
@@ -616,6 +863,15 @@ const Loan* Library::findLoan(int loanId) const noexcept {
     return nullptr;
 }
 
+const PaymentRecord* Library::findPayment(int paymentId) const noexcept {
+    for (const PaymentRecord& payment : payments_) {
+        if (payment.id == paymentId) {
+            return &payment;
+        }
+    }
+    return nullptr;
+}
+
 BorrowLoanStatus Library::borrowBook(int readerId,
                                      int copyId,
                                      const date_util::Date& borrowedOn,
@@ -627,17 +883,33 @@ BorrowLoanStatus Library::borrowBook(int readerId,
         return BorrowLoanStatus::ReaderNotFound;
     }
 
-    // 读者资格在业务层判断：有逾期记录优先提示冻结，未逾期才看上限。
+    // 读者资格在业务层判断：逾期未还与未结清欠费均限制借书；日期早于历史付款也返回非法日期。
     const BorrowEligibility eligibility = borrowEligibility(readerId, borrowedOn);
-    if (eligibility.status == BorrowEligibilityStatus::HasOverdue) {
-        return BorrowLoanStatus::HasOverdue;
-    }
-    if (eligibility.status == BorrowEligibilityStatus::LimitReached) {
-        return BorrowLoanStatus::LimitReached;
+    switch (eligibility.status) {
+        case BorrowEligibilityStatus::Ok:
+            break;
+        case BorrowEligibilityStatus::ReaderNotFound:
+            return BorrowLoanStatus::ReaderNotFound;
+        case BorrowEligibilityStatus::InvalidDate:
+            return BorrowLoanStatus::InvalidDate;
+        case BorrowEligibilityStatus::ReaderDisabled:
+            return BorrowLoanStatus::ReaderDisabled;
+        case BorrowEligibilityStatus::HasOverdue:
+            return BorrowLoanStatus::HasOverdue;
+        case BorrowEligibilityStatus::HasUnpaidFine:
+            return BorrowLoanStatus::HasUnpaidFine;
+        case BorrowEligibilityStatus::HasOverdueAndUnpaidFine:
+            return BorrowLoanStatus::HasOverdueAndUnpaidFine;
+        case BorrowEligibilityStatus::LimitReached:
+            return BorrowLoanStatus::LimitReached;
     }
 
-    if (findCopy(copyId) == nullptr) {
+    const BookCopy* copy = findCopy(copyId);
+    if (copy == nullptr) {
         return BorrowLoanStatus::CopyNotFound;
+    }
+    if (copy->withdrawn) {
+        return BorrowLoanStatus::CopyWithdrawn;
     }
     if (isCopyOnLoan(copyId)) {
         return BorrowLoanStatus::AlreadyBorrowed;
@@ -680,6 +952,7 @@ BorrowLoanStatus Library::borrowBook(int readerId,
     loan.copyId = copyId;
     loan.borrowedOn = borrowedOn;
     loan.dueOn = dueOn;
+    loan.fineApplicable = true;
     loans_.push_back(loan);
 
     if (outLoanId != nullptr) {
@@ -715,6 +988,15 @@ ReturnLoanStatus Library::returnBook(int loanId,
         date_util::compare(returnedOn, target->renewals.back().renewedOn) < 0) {
         return ReturnLoanStatus::ReturnBeforeRenewal;
     }
+    // 发生缴费后，归还日期不得早于本册已经登记的最后一次付款日期（同日允许）。
+    for (const PaymentRecord& payment : payments_) {
+        for (const PaymentAllocation& alloc : payment.allocations) {
+            if (alloc.loanId == loanId &&
+                date_util::compare(returnedOn, payment.paidOn) < 0) {
+                return ReturnLoanStatus::ReturnBeforePayment;
+            }
+        }
+    }
     target->returnedOn = returnedOn;
     return ReturnLoanStatus::Ok;
 }
@@ -733,16 +1015,13 @@ RenewalEligibility Library::renewalEligibility(
     }
     result.currentDueOn = loan->dueOn;
     result.renewalCount = loan->renewals.size();
-    if (findReader(loan->readerId) == nullptr) {
+    const Reader* reader = findReader(loan->readerId);
+    if (reader == nullptr) {
         result.status = RenewalEligibilityStatus::ReaderNotFound;
         return result;
     }
     if (loan->returnedOn.has_value()) {
         result.status = RenewalEligibilityStatus::AlreadyReturned;
-        return result;
-    }
-    if (loan->renewals.size() >= kMaxRenewals) {
-        result.status = RenewalEligibilityStatus::RenewalLimitReached;
         return result;
     }
     if (date_util::compare(renewedOn, loan->borrowedOn) < 0) {
@@ -755,17 +1034,74 @@ RenewalEligibility Library::renewalEligibility(
         return result;
     }
 
-    // 续借不能掩盖已经发生的逾期：本条记录或该读者其他未还记录
-    // 在续借当天严格晚于各自应还日期时，一律拒绝。
-    for (const Loan& other : loans_) {
-        if (other.readerId != loan->readerId ||
-            other.returnedOn.has_value()) {
-            continue;
-        }
-        if (date_util::compare(renewedOn, other.dueOn) > 0) {
-            result.status = RenewalEligibilityStatus::ReaderHasOverdue;
+    // 日期不得早于该读者已有付款日期。
+    std::unordered_map<int, std::int64_t> paidByLoan;
+    for (const PaymentRecord& payment : payments_) {
+        if (payment.readerId == loan->readerId &&
+            date_util::compare(renewedOn, payment.paidOn) < 0) {
+            result.status = RenewalEligibilityStatus::InvalidDate;
             return result;
         }
+        for (const PaymentAllocation& alloc : payment.allocations) {
+            std::int64_t sum = 0;
+            if (!fine::checkedAdd(paidByLoan[alloc.loanId], alloc.amountCents,
+                                  sum)) {
+                result.status = RenewalEligibilityStatus::InvalidDate;
+                return result;
+            }
+            paidByLoan[alloc.loanId] = sum;
+        }
+    }
+
+    // 续借必须同时满足：无任何逾期未还记录，且无任何未结清逾期费用。
+    std::size_t overdueCount = 0;
+    std::int64_t unpaidCents = 0;
+    for (const Loan& other : loans_) {
+        if (other.readerId != loan->readerId) {
+            continue;
+        }
+        if (!other.returnedOn.has_value() &&
+            date_util::compare(renewedOn, other.dueOn) > 0) {
+            ++overdueCount;
+        }
+        const auto paidIt = paidByLoan.find(other.id);
+        const std::int64_t paidCents =
+            paidIt != paidByLoan.end() ? paidIt->second : 0;
+        const date_util::Date evalDate =
+            other.returnedOn.has_value() ? other.returnedOn.value() : renewedOn;
+        const fine::LoanFineDetail detail =
+            fine::calculateLoanFine(other, evalDate, paidCents);
+        if (detail.status != fine::LoanFineStatus::Ok) {
+            result.status = RenewalEligibilityStatus::InvalidDate;
+            return result;
+        }
+        std::int64_t nextUnpaid = 0;
+        if (!fine::checkedAdd(unpaidCents, detail.unpaidCents, nextUnpaid)) {
+            result.status = RenewalEligibilityStatus::InvalidDate;
+            return result;
+        }
+        unpaidCents = nextUnpaid;
+    }
+    result.unpaidFineCents = unpaidCents;
+    if (!reader->enabled) {
+        result.status = RenewalEligibilityStatus::ReaderDisabled;
+        return result;
+    }
+    if (loan->renewals.size() >= kMaxRenewals) {
+        result.status = RenewalEligibilityStatus::RenewalLimitReached;
+        return result;
+    }
+    if (overdueCount > 0 && unpaidCents > 0) {
+        result.status = RenewalEligibilityStatus::ReaderHasOverdueAndUnpaidFine;
+        return result;
+    }
+    if (overdueCount > 0) {
+        result.status = RenewalEligibilityStatus::ReaderHasOverdue;
+        return result;
+    }
+    if (unpaidCents > 0) {
+        result.status = RenewalEligibilityStatus::ReaderHasUnpaidFine;
+        return result;
     }
 
     const long long remainingDays = date_util::diffDays(renewedOn, loan->dueOn);
@@ -812,6 +1148,91 @@ RenewalEligibilityStatus Library::renewLoan(
     return RenewalEligibilityStatus::LoanNotFound;
 }
 
+SettleFinesStatus Library::settleAllReaderFines(int readerId,
+                                                const date_util::Date& paidOn,
+                                                PaymentRecord* outPayment) {
+    if (!date_util::isValid(paidOn)) {
+        return SettleFinesStatus::InvalidDate;
+    }
+    if (findReader(readerId) == nullptr) {
+        return SettleFinesStatus::ReaderNotFound;
+    }
+
+    std::unordered_map<int, std::int64_t> paidByLoan;
+    for (const PaymentRecord& payment : payments_) {
+        if (payment.readerId == readerId &&
+            date_util::compare(paidOn, payment.paidOn) < 0) {
+            return SettleFinesStatus::InvalidDate;
+        }
+        for (const PaymentAllocation& alloc : payment.allocations) {
+            std::int64_t sum = 0;
+            if (!fine::checkedAdd(paidByLoan[alloc.loanId], alloc.amountCents,
+                                  sum)) {
+                return SettleFinesStatus::Overflow;
+            }
+            paidByLoan[alloc.loanId] = sum;
+        }
+    }
+
+    std::vector<const Loan*> readerLoans;
+    for (const Loan& loan : loans_) {
+        if (loan.readerId == readerId) {
+            readerLoans.push_back(&loan);
+        }
+    }
+    std::sort(readerLoans.begin(), readerLoans.end(),
+              [](const Loan* left, const Loan* right) {
+                  return left->id < right->id;
+              });
+
+    std::vector<PaymentAllocation> allocations;
+    std::int64_t totalCents = 0;
+    for (const Loan* loan : readerLoans) {
+        const auto paidIt = paidByLoan.find(loan->id);
+        const std::int64_t paidCents =
+            paidIt != paidByLoan.end() ? paidIt->second : 0;
+        const fine::LoanFineDetail detail =
+            fine::calculateLoanFine(*loan, paidOn, paidCents);
+        if (detail.status == fine::LoanFineStatus::InvalidDate) {
+            return SettleFinesStatus::InvalidDate;
+        }
+        if (detail.status == fine::LoanFineStatus::Overflow ||
+            detail.status == fine::LoanFineStatus::Overpaid) {
+            return SettleFinesStatus::Overflow;
+        }
+        if (detail.unpaidCents > 0) {
+            std::int64_t nextTotal = 0;
+            if (!fine::checkedAdd(totalCents, detail.unpaidCents, nextTotal)) {
+                return SettleFinesStatus::Overflow;
+            }
+            totalCents = nextTotal;
+            allocations.push_back(
+                PaymentAllocation{loan->id, detail.unpaidCents});
+        }
+    }
+
+    if (allocations.empty() || totalCents == 0) {
+        return SettleFinesStatus::NoUnpaidFine;
+    }
+    if (nextPaymentId_ > kMaxId) {
+        return SettleFinesStatus::PaymentIdExhausted;
+    }
+
+    PaymentRecord record;
+    record.id = static_cast<int>(nextPaymentId_);
+    ++nextPaymentId_;
+    record.readerId = readerId;
+    record.paidOn = paidOn;
+    record.totalCents = totalCents;
+    record.allocations = std::move(allocations);
+    payments_.push_back(record);
+
+    if (outPayment != nullptr) {
+        *outPayment = payments_.back();
+    }
+    return SettleFinesStatus::Ok;
+}
+
 bool Library::isCopyOnLoan(int copyId) const noexcept {
     return std::any_of(loans_.begin(), loans_.end(),
                        [copyId](const Loan& loan) {
@@ -855,23 +1276,68 @@ BorrowEligibility Library::borrowEligibility(int readerId,
         result.status = BorrowEligibilityStatus::InvalidDate;
         return result;
     }
-    if (findReader(readerId) == nullptr) {
+    const Reader* reader = findReader(readerId);
+    if (reader == nullptr) {
         result.status = BorrowEligibilityStatus::ReaderNotFound;
         return result;
     }
 
-    for (const Loan& loan : loans_) {
-        if (loan.readerId != readerId || loan.returnedOn.has_value()) {
-            continue;
+    std::unordered_map<int, std::int64_t> paidByLoan;
+    for (const PaymentRecord& payment : payments_) {
+        if (payment.readerId == readerId &&
+            date_util::compare(today, payment.paidOn) < 0) {
+            result.status = BorrowEligibilityStatus::InvalidDate;
+            return result;
         }
-        ++result.activeCount;
-        if (isLoanOverdue(loan, today)) {
-            ++result.overdueCount;
+        for (const PaymentAllocation& alloc : payment.allocations) {
+            std::int64_t sum = 0;
+            if (!fine::checkedAdd(paidByLoan[alloc.loanId], alloc.amountCents,
+                                  sum)) {
+                result.status = BorrowEligibilityStatus::InvalidDate;
+                return result;
+            }
+            paidByLoan[alloc.loanId] = sum;
         }
     }
 
-    if (result.overdueCount > 0) {
+    for (const Loan& loan : loans_) {
+        if (loan.readerId != readerId) {
+            continue;
+        }
+        if (!loan.returnedOn.has_value()) {
+            ++result.activeCount;
+            if (isLoanOverdue(loan, today)) {
+                ++result.overdueCount;
+            }
+        }
+        const auto paidIt = paidByLoan.find(loan.id);
+        const std::int64_t paidCents =
+            paidIt != paidByLoan.end() ? paidIt->second : 0;
+        const date_util::Date evalDate =
+            loan.returnedOn.has_value() ? loan.returnedOn.value() : today;
+        const fine::LoanFineDetail detail =
+            fine::calculateLoanFine(loan, evalDate, paidCents);
+        if (detail.status != fine::LoanFineStatus::Ok) {
+            result.status = BorrowEligibilityStatus::InvalidDate;
+            return result;
+        }
+        std::int64_t nextUnpaid = 0;
+        if (!fine::checkedAdd(result.unpaidFineCents, detail.unpaidCents,
+                              nextUnpaid)) {
+            result.status = BorrowEligibilityStatus::InvalidDate;
+            return result;
+        }
+        result.unpaidFineCents = nextUnpaid;
+    }
+
+    if (!reader->enabled) {
+        result.status = BorrowEligibilityStatus::ReaderDisabled;
+    } else if (result.overdueCount > 0 && result.unpaidFineCents > 0) {
+        result.status = BorrowEligibilityStatus::HasOverdueAndUnpaidFine;
+    } else if (result.overdueCount > 0) {
         result.status = BorrowEligibilityStatus::HasOverdue;
+    } else if (result.unpaidFineCents > 0) {
+        result.status = BorrowEligibilityStatus::HasUnpaidFine;
     } else if (result.activeCount >= kMaxActiveLoans) {
         result.status = BorrowEligibilityStatus::LimitReached;
     } else {
@@ -1038,7 +1504,9 @@ bool Library::restoreFromSnapshot(const LibrarySnapshot& snapshot,
     }
 
     std::set<int> copyIds;
+    std::set<int> withdrawnCopyIds;
     std::vector<BookCopy> normalizedCopies;
+    normalizedCopies.reserve(snapshot.copies.size());
     for (const BookCopy& copy : snapshot.copies) {
         if (copy.id <= 0) {
             error = "馆藏编号必须为正整数：" + id_text(copy.id) + "。";
@@ -1060,10 +1528,15 @@ bool Library::restoreFromSnapshot(const LibrarySnapshot& snapshot,
             return false;
         }
         normalized.location = text::trim(copy.location);
+        if (normalized.withdrawn) {
+            withdrawnCopyIds.insert(normalized.id);
+        }
         normalizedCopies.push_back(std::move(normalized));
     }
 
     std::set<int> readerIds;
+    std::vector<Reader> normalizedReaders;
+    normalizedReaders.reserve(snapshot.readers.size());
     for (const Reader& reader : snapshot.readers) {
         if (reader.id <= 0) {
             error = "读者编号必须为正整数：" + id_text(reader.id) + "。";
@@ -1073,13 +1546,36 @@ bool Library::restoreFromSnapshot(const LibrarySnapshot& snapshot,
             error = "读者编号重复：" + id_text(reader.id) + "。";
             return false;
         }
-        if (text::trim(reader.name).empty()) {
+        const std::string normalizedName = text::trim(reader.name);
+        if (normalizedName.empty()) {
             error = "读者编号 " + id_text(reader.id) + " 的姓名为空。";
             return false;
         }
+        std::string normalizedPhone;
+        if (contact_util::validatePhone(reader.phone, &normalizedPhone) ==
+            contact_util::FieldValidationStatus::Invalid) {
+            error = "读者编号 " + id_text(reader.id) +
+                    " 的手机号格式不合法（非空时须为 11 位 1 开头数字）。";
+            return false;
+        }
+        std::string normalizedEmail;
+        if (contact_util::validateEmail(reader.email, &normalizedEmail) ==
+            contact_util::FieldValidationStatus::Invalid) {
+            error = "读者编号 " + id_text(reader.id) + " 的邮箱格式不合法。";
+            return false;
+        }
+        Reader normalized = reader;
+        normalized.name = normalizedName;
+        // v7 允许旧读者 phone 为空；legacyContact 允许任意既有历史文本，
+        // 避免为了格式清洗而使旧文件无法打开。
+        normalized.phone = normalizedPhone;
+        normalized.email = normalizedEmail;
+        normalized.legacyContact = text::trim(reader.legacyContact);
+        normalizedReaders.push_back(std::move(normalized));
     }
 
     std::set<int> loanIds;
+    std::unordered_map<int, const Loan*> loansById;
     std::map<int, std::vector<const Loan*>> loansByCopy;
     std::map<int, std::size_t> activeByReader;
     for (const Loan& loan : snapshot.loans) {
@@ -1092,6 +1588,11 @@ bool Library::restoreFromSnapshot(const LibrarySnapshot& snapshot,
             error = "借阅编号重复：" + id_text(loan.id) + "。";
             return false;
         }
+        if (!loan.fineApplicable && !loan.returnedOn.has_value()) {
+            error = where + " 尚未归还，历史免追收标志仅允许用于已归还记录。";
+            return false;
+        }
+        loansById.emplace(loan.id, &loan);
         if (readerIds.count(loan.readerId) == 0) {
             error = where + " 的读者编号 " + id_text(loan.readerId) +
                     " 不存在。";
@@ -1181,6 +1682,11 @@ bool Library::restoreFromSnapshot(const LibrarySnapshot& snapshot,
                 return false;
             }
         } else {
+            if (withdrawnCopyIds.count(loan.copyId) > 0) {
+                error = "馆藏编号 " + id_text(loan.copyId) +
+                        " 已下架，不能存在尚未归还的借阅记录（" + where + "）。";
+                return false;
+            }
             ++activeByReader[loan.readerId];
         }
         loansByCopy[loan.copyId].push_back(&loan);
@@ -1228,11 +1734,134 @@ bool Library::restoreFromSnapshot(const LibrarySnapshot& snapshot,
         }
     }
 
+    // 校验缴费事实记录：编号唯一、日期合法、每条分配正数且不重复归属同一读者、
+    // 分配之和等于总金额、不向免追收历史分配，且按付款顺序核对截至各付款日不超额支付。
+    std::set<int> paymentIds;
+    std::vector<const PaymentRecord*> orderedPayments;
+    orderedPayments.reserve(snapshot.payments.size());
+    for (const PaymentRecord& payment : snapshot.payments) {
+        const std::string where = "缴费记录编号 " + id_text(payment.id);
+        if (payment.id <= 0) {
+            error = "缴费编号必须为正整数：" + id_text(payment.id) + "。";
+            return false;
+        }
+        if (!paymentIds.insert(payment.id).second) {
+            error = "缴费编号重复：" + id_text(payment.id) + "。";
+            return false;
+        }
+        if (readerIds.count(payment.readerId) == 0) {
+            error = where + " 的读者编号 " + id_text(payment.readerId) +
+                    " 不存在。";
+            return false;
+        }
+        if (!date_util::isValid(payment.paidOn)) {
+            error = where + " 的缴费日期不合法。";
+            return false;
+        }
+        if (payment.totalCents <= 0) {
+            error = where + " 的总金额必须大于 0。";
+            return false;
+        }
+        if (payment.allocations.empty()) {
+            error = where + " 缺少分配明细。";
+            return false;
+        }
+        std::set<int> seenLoans;
+        std::int64_t sumCents = 0;
+        for (const PaymentAllocation& alloc : payment.allocations) {
+            if (alloc.amountCents <= 0) {
+                error = where + " 包含非正数的分配金额。";
+                return false;
+            }
+            if (!seenLoans.insert(alloc.loanId).second) {
+                error = where + " 对借阅编号 " + id_text(alloc.loanId) +
+                        " 存在重复分配。";
+                return false;
+            }
+            const auto loanIt = loansById.find(alloc.loanId);
+            if (loanIt == loansById.end()) {
+                error = where + " 的借阅编号 " + id_text(alloc.loanId) +
+                        " 不存在。";
+                return false;
+            }
+            const Loan& loan = *loanIt->second;
+            if (loan.readerId != payment.readerId) {
+                error = where + " 的借阅编号 " + id_text(alloc.loanId) +
+                        " 不属于该读者。";
+                return false;
+            }
+            if (!loan.fineApplicable) {
+                error = where + " 向启用前已归还的免追收记录分配了费用。";
+                return false;
+            }
+            if (date_util::compare(payment.paidOn, loan.borrowedOn) < 0) {
+                error = where + " 的缴费日期早于借出日期。";
+                return false;
+            }
+            if (!fine::checkedAdd(sumCents, alloc.amountCents, sumCents)) {
+                error = where + " 的分配金额合计溢出。";
+                return false;
+            }
+        }
+        if (sumCents != payment.totalCents) {
+            error = where + " 的分配金额合计与总金额不一致。";
+            return false;
+        }
+        orderedPayments.push_back(&payment);
+    }
+
+    std::sort(orderedPayments.begin(), orderedPayments.end(),
+              [](const PaymentRecord* left, const PaymentRecord* right) {
+                  const int cmp =
+                      date_util::compare(left->paidOn, right->paidOn);
+                  if (cmp != 0) {
+                      return cmp < 0;
+                  }
+                  return left->id < right->id;
+              });
+
+    std::unordered_map<int, std::int64_t> paidByLoanSoFar;
+    for (const PaymentRecord* payment : orderedPayments) {
+        const std::string where = "缴费记录编号 " + id_text(payment->id);
+        for (const PaymentAllocation& alloc : payment->allocations) {
+            const Loan& loan = *loansById.at(alloc.loanId);
+            // 历史付款核对只能使用截至该付款日期已经发生的费用（若更早归还则截至归还日），
+            // 不能用付款之后继续产生的逾期费用反向证明当时没有超收。
+            const date_util::Date capDate =
+                (loan.returnedOn.has_value() &&
+                 date_util::compare(loan.returnedOn.value(),
+                                    payment->paidOn) < 0)
+                    ? loan.returnedOn.value()
+                    : payment->paidOn;
+            Loan cappedLoan = loan;
+            cappedLoan.returnedOn = capDate;
+            const fine::LoanFineDetail detail =
+                fine::calculateLoanFine(cappedLoan, capDate, 0);
+            if (detail.status != fine::LoanFineStatus::Ok) {
+                error = where + " 对应的借阅计费溢出或状态异常。";
+                return false;
+            }
+            std::int64_t newPaid = 0;
+            if (!fine::checkedAdd(paidByLoanSoFar[alloc.loanId],
+                                  alloc.amountCents, newPaid)) {
+                error = where + " 的累计付款金额溢出。";
+                return false;
+            }
+            if (newPaid > detail.accruedCents) {
+                error = where + " 对借阅编号 " + id_text(alloc.loanId) +
+                        " 的累计实缴金额超过截至付款日已产生费用。";
+                return false;
+            }
+            paidByLoanSoFar[alloc.loanId] = newPaid;
+        }
+    }
+
     std::vector<int> bookIdList;
     std::vector<int> copyIdList;
     std::vector<int> readerIdList;
     std::vector<int> loanIdList;
     std::vector<int> categoryIdList;
+    std::vector<int> paymentIdList;
     for (const Book& book : snapshot.books) {
         bookIdList.push_back(book.id);
     }
@@ -1248,17 +1877,22 @@ bool Library::restoreFromSnapshot(const LibrarySnapshot& snapshot,
     for (const Category& category : categories) {
         categoryIdList.push_back(category.id);
     }
+    for (const PaymentRecord& payment : snapshot.payments) {
+        paymentIdList.push_back(payment.id);
+    }
 
     nextBookId_ = compute_next_id(bookIdList);
     nextCopyId_ = compute_next_id(copyIdList);
     nextReaderId_ = compute_next_id(readerIdList);
     nextLoanId_ = compute_next_id(loanIdList);
     nextCategoryId_ = compute_next_id(categoryIdList);
+    nextPaymentId_ = compute_next_id(paymentIdList);
 
     books_ = std::move(normalizedBooks);
     copies_ = std::move(normalizedCopies);
-    readers_ = snapshot.readers;
+    readers_ = std::move(normalizedReaders);
     loans_ = snapshot.loans;
     categories_ = std::move(categories);
+    payments_ = snapshot.payments;
     return true;
 }

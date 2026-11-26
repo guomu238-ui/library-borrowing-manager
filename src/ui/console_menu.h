@@ -25,8 +25,10 @@ private:
     bool addReaderFlow();
     // 读者查询（菜单 8）：按编号查询或按姓名关键词查找，选中后进入详情。
     bool findReaderFlow();
-    // 读者详情：在借明细、归还/续借所选记录、查看完整历史。
+    // 读者详情：在借明细、归还/续借所选记录、查看完整历史、补录或修改联系方式。
     bool readerDetailFlow(int readerId);
+    // 补录或修改读者联系方式；返回 false 表示 EOF。
+    bool updateReaderContactFlow(int readerId);
     // 按读者名下记录选择要归还的借阅（菜单 8 详情与菜单 11 共用）。
     bool selectLoanForReturn(int readerId);
     // 借书栏目：在“全部/普通分类 + 搜索条件”的范围内浏览、查看详情并确认借阅，
@@ -73,8 +75,16 @@ private:
     // 在借与逾期只读总览（主菜单 15）；返回 false 表示 EOF。
     bool activeLoansOverviewFlow();
 
+    // 按姓名关键词查找并按编号选中一名读者；返回 false 表示 EOF，
+    // outReaderId 为 0 表示取消或未选中。菜单 8 与菜单 17 共用同一身份选择流程。
+    bool selectReaderByNameFlow(int& outReaderId);
+
     // 书籍借阅排行榜（主菜单 16，只读）；返回 false 表示 EOF。
     bool borrowingRankingFlow();
+
+    // 逾期费用与缴费（主菜单 17，支持按编号或姓名查找并登记全额收款）；返回 false 表示 EOF。
+    bool finesAndPaymentFlow();
+    bool readerFineDetailFlow(int readerId);
 
     void listBooks() const;
     void listCategories() const;

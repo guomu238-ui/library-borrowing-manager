@@ -68,8 +68,8 @@ void checkCountingAndRenewalRules() {
     lib.addCopy(bookB2, &cB2);
 
     int r1 = 0, r2 = 0;
-    lib.addReader("读者1", &r1);
-    lib.addReader("读者2", &r2);
+    lib.addReader("读者1", "13800000001", "", &r1);
+    lib.addReader("读者2", "13800000002", "", &r2);
 
     // bookA：cA1 借出-归还-再借（2 次，其中第 2 次续借两次仍只算 1 次），cA2 借出未还（1 次） -> 共 3 次；当前总 2 / 借出 2 / 可借 0
     int l1 = 0, l2 = 0, l3 = 0;
@@ -138,8 +138,8 @@ void checkTimeWindowAndBoundaries() {
     lib.addCopy(b4, &c4);
 
     int r1 = 0, r2 = 0;
-    lib.addReader("R1", &r1);
-    lib.addReader("R2", &r2);
+    lib.addReader("R1", "13800000011", "r1@example.com", &r1);
+    lib.addReader("R2", "13800000012", "r2@example.com", &r2);
 
     // 统计日 asOf = 2026-03-01（非闰年；2 月 28 天）：today-29 = 2026-01-31，today-30 = 2026-01-30
     int l1 = 0, l2 = 0, l3 = 0, l4 = 0;
@@ -174,7 +174,7 @@ void checkTimeWindowAndBoundaries() {
     int eb = 0, ec = 0, er = 0, el = 0;
     earlyLib.addBook("公元元年书", "作者", "E-1", &eb);
     earlyLib.addCopy(eb, &ec);
-    earlyLib.addReader("早期读者", &er);
+    earlyLib.addReader("早期读者", "13800000003", "", &er);
     earlyLib.borrowBook(er, ec, makeDate(1, 1, 1), &el);
     const query::BookBorrowRanking clamped = query::build_book_borrow_ranking(
         earlyLib, makeDate(1, 1, 10), query::RankingScope::Last30Days);
@@ -189,7 +189,7 @@ void checkTimeWindowAndBoundaries() {
     int lb = 0, lc = 0, lr = 0, ll = 0;
     leapLib.addBook("闰年跨月", "作者", "L-1", &lb);
     leapLib.addCopy(lb, &lc);
-    leapLib.addReader("闰年读者", &lr);
+    leapLib.addReader("闰年读者", "13800000004", "", &lr);
     leapLib.borrowBook(lr, lc, makeDate(2024, 2, 1), &ll);
     const query::BookBorrowRanking leapRecent = query::build_book_borrow_ranking(
         leapLib, makeDate(2024, 3, 1), query::RankingScope::Last30Days);
@@ -202,7 +202,7 @@ void checkTimeWindowAndBoundaries() {
 void checkMoreThanTenBooksAndStability() {
     Library lib;
     int reader = 0;
-    lib.addReader("大量借阅读者", &reader);
+    lib.addReader("大量借阅读者", "13800000005", "", &reader);
     std::vector<int> bookIds;
     std::vector<int> copyIds;
     for (int i = 1; i <= 12; ++i) {

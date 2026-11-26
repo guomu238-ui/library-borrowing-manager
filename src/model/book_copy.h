@@ -14,4 +14,6 @@ struct BookCopy {
     std::optional<date_util::Date> receivedOn;
     // 存放位置；保存前已去首尾空白，空字符串表示未登记。
     std::string location;
+    // 馆藏下架状态：下架后禁止借出且拒绝在借状态下下架，历史记录仍保留（v1～v8 默认未下架）。
+    bool withdrawn = false;
 };
