@@ -23,7 +23,12 @@ private:
     bool addCopyFlow();
     bool searchFlow(bool byAuthor);
     bool addReaderFlow();
+    // 读者查询（菜单 8）：按编号查询或按姓名关键词查找，选中后进入详情。
     bool findReaderFlow();
+    // 读者详情：在借明细、归还/续借所选记录、查看完整历史。
+    bool readerDetailFlow(int readerId);
+    // 按读者名下记录选择要归还的借阅（菜单 8 详情与菜单 11 共用）。
+    bool selectLoanForReturn(int readerId);
     // 借书栏目：在“全部/普通分类 + 搜索条件”的范围内浏览、查看详情并确认借阅，
     // 也保留直接输入馆藏编号的快捷借书。所有修改仍先走候选状态与自动保存。
     bool borrowBrowserFlow();
@@ -42,7 +47,16 @@ private:
                             const std::string& titleKeyword,
                             const std::string& authorKeyword) const;
     bool returnFlow();
+    // 展示借阅信息并确认后办理归还；返回 false 表示 EOF。
+    // 菜单 8 详情、菜单 10 两条路径与菜单 11 共用同一执行逻辑。
+    bool confirmAndReturnLoan(int loanId);
     bool readerLoansFlow();
+    bool renewLoanFlow(int readerId);
+
+    // 读者摘要、完整历史与当前未归还明细（三个入口共用，保持显示一致）。
+    void printReaderSummary(int readerId) const;
+    void printReaderHistory(int readerId) const;
+    void printUnreturnedLoans(int readerId) const;
 
     // 分类管理子菜单及各操作；返回 false 同样表示 EOF。
     bool categoryMenuFlow();
@@ -55,6 +69,12 @@ private:
     bool copyInfoMenuFlow();
     bool queryCopyFlow();
     bool updateCopyInfoFlow();
+
+    // 在借与逾期只读总览（主菜单 15）；返回 false 表示 EOF。
+    bool activeLoansOverviewFlow();
+
+    // 书籍借阅排行榜（主菜单 16，只读）；返回 false 表示 EOF。
+    bool borrowingRankingFlow();
 
     void listBooks() const;
     void listCategories() const;

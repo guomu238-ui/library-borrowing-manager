@@ -23,12 +23,20 @@ namespace storage {
 namespace {
 
 constexpr const char* kFormatId = "library-data";
-// 写入时总是使用新格式；读取时兼容旧版 library-data 1、2。
-constexpr int kFormatVersion = 3;
+// 写入时总是使用新格式；读取时兼容旧版 library-data 1～4。
+constexpr int kFormatVersion = 5;
 constexpr int kLegacyV1FormatVersion = 1;
 constexpr int kLegacyV2FormatVersion = 2;
+constexpr int kLegacyV3FormatVersion = 3;
+constexpr int kLegacyV4FormatVersion = 4;
 constexpr const char* kEndMarker = "end";
 constexpr std::size_t kMaxRecordsPerSection = 1000000;
+
+enum class LoanRenewalFormat {
+    None,      // v1～v3：无续借字段
+    V4Single,  // v4：0 - - - 或 1 日期 日期 日期
+    V5List,    // v5：事件数（0～2）后依次跟每条事件的三个日期，0 后无占位
+};
 
 std::filesystem::path current_executable_path() {
     std::wstring buffer(512, L'\0');
@@ -299,6 +307,7 @@ bool parse_readers_section(const std::vector<std::string>& lines,
 
 bool parse_loans_section(const std::vector<std::string>& lines,
                          std::size_t& index, std::size_t count,
+                         LoanRenewalFormat renewalFormat,
                          LibrarySnapshot& snapshot, std::string& error) {
     for (std::size_t i = 0; i < count; ++i) {
         if (index >= lines.size()) {
@@ -321,11 +330,6 @@ bool parse_loans_section(const std::vector<std::string>& lines,
             error = line_label(index) + "借阅记录缺少归还日期字段。";
             return false;
         }
-        std::string extra;
-        if (iss >> extra) {
-            error = line_label(index) + "借阅记录后存在多余内容。";
-            return false;
-        }
         if (returnedToken != "-") {
             date_util::Date returnedOn;
             if (!date_util::tryParse(returnedToken, returnedOn)) {
@@ -333,6 +337,129 @@ bool parse_loans_section(const std::vector<std::string>& lines,
                 return false;
             }
             loan.returnedOn = returnedOn;
+        }
+
+        if (renewalFormat == LoanRenewalFormat::None) {
+            std::string extra;
+            if (iss >> extra) {
+                error = line_label(index) + "借阅记录后存在多余内容。";
+                return false;
+            }
+            snapshot.loans.push_back(loan);
+            ++index;
+            continue;
+        }
+
+        if (renewalFormat == LoanRenewalFormat::V4Single) {
+            int renewalCount = 0;
+            std::string renewalToken;
+            std::string previousToken;
+            std::string extendedToken;
+            if (!(iss >> renewalCount) ||
+                (renewalCount != 0 && renewalCount != 1) ||
+                !(iss >> renewalToken) || !(iss >> previousToken) ||
+                !(iss >> extendedToken)) {
+                error = line_label(index) +
+                        "续借字段格式错误（应为：次数 续借日期或- "
+                        "延期前应还日期或- 延期后应还日期或-）。";
+                return false;
+            }
+            std::string extra;
+            if (iss >> extra) {
+                error = line_label(index) + "借阅记录后存在多余内容。";
+                return false;
+            }
+            const bool hasAllDates = renewalToken != "-" &&
+                                     previousToken != "-" &&
+                                     extendedToken != "-";
+            const bool hasNoDates = renewalToken == "-" &&
+                                    previousToken == "-" &&
+                                    extendedToken == "-";
+            if (renewalCount == 0 && !hasNoDates) {
+                error = line_label(index) +
+                        "续借次数为 0 时必须使用三个「-」占位。";
+                return false;
+            }
+            if (renewalCount == 1 && !hasAllDates) {
+                error = line_label(index) +
+                        "续借次数为 1 时必须填写续借日期与前后应还日期。";
+                return false;
+            }
+            if (renewalCount == 1) {
+                Renewal renewal;
+                if (!date_util::tryParse(renewalToken, renewal.renewedOn)) {
+                    error =
+                        line_label(index) + "续借日期不合法：" + renewalToken;
+                    return false;
+                }
+                if (!date_util::tryParse(previousToken,
+                                         renewal.previousDueOn)) {
+                    error = line_label(index) + "延期前应还日期不合法：" +
+                            previousToken;
+                    return false;
+                }
+                if (!date_util::tryParse(extendedToken, renewal.newDueOn)) {
+                    error = line_label(index) + "延期后应还日期不合法：" +
+                            extendedToken;
+                    return false;
+                }
+                loan.renewals.push_back(renewal);
+            }
+            snapshot.loans.push_back(loan);
+            ++index;
+            continue;
+        }
+
+        // v5：事件数量（0～kMaxRenewals），后接每条事件的三个日期；0 后不写占位。
+        std::string countToken;
+        if (!(iss >> countToken)) {
+            error = line_label(index) + "借阅记录缺少续借事件数量字段。";
+            return false;
+        }
+        std::size_t renewalCount = 0;
+        if (countToken == "0") {
+            renewalCount = 0;
+        } else if (countToken == "1") {
+            renewalCount = 1;
+        } else if (countToken == "2") {
+            renewalCount = 2;
+        } else {
+            error = line_label(index) +
+                    "续借事件数量不合法（只允许 0、1 或 2）：" + countToken;
+            return false;
+        }
+        for (std::size_t r = 0; r < renewalCount; ++r) {
+            std::string renewalToken;
+            std::string previousToken;
+            std::string extendedToken;
+            if (!(iss >> renewalToken) || !(iss >> previousToken) ||
+                !(iss >> extendedToken)) {
+                error = line_label(index) +
+                        "续借事件字段缺失（每条事件需提供：续借日期 "
+                        "延期前应还日期 延期后应还日期）。";
+                return false;
+            }
+            Renewal renewal;
+            if (!date_util::tryParse(renewalToken, renewal.renewedOn)) {
+                error = line_label(index) + "续借日期不合法：" + renewalToken;
+                return false;
+            }
+            if (!date_util::tryParse(previousToken, renewal.previousDueOn)) {
+                error = line_label(index) + "延期前应还日期不合法：" +
+                        previousToken;
+                return false;
+            }
+            if (!date_util::tryParse(extendedToken, renewal.newDueOn)) {
+                error = line_label(index) + "延期后应还日期不合法：" +
+                        extendedToken;
+                return false;
+            }
+            loan.renewals.push_back(renewal);
+        }
+        std::string extra;
+        if (iss >> extra) {
+            error = line_label(index) + "借阅记录后存在多余内容。";
+            return false;
         }
         snapshot.loans.push_back(loan);
         ++index;
@@ -360,7 +487,7 @@ bool parse_library_text(const std::string& content, LibrarySnapshot& snapshot,
     int version = 0;
     if (!(headerStream >> formatId >> version) || formatId != kFormatId) {
         error = line_label(index) +
-                "缺少格式标识，应为「library-data 3」（可能不是本程序的 "
+                "缺少格式标识，应为「library-data 5」（可能不是本程序的 "
                 "UTF-8 数据文件）。";
         return false;
     }
@@ -369,16 +496,24 @@ bool parse_library_text(const std::string& content, LibrarySnapshot& snapshot,
         error = line_label(index) + "格式标识行存在多余内容。";
         return false;
     }
-    if (version != kFormatVersion && version != kLegacyV2FormatVersion &&
+    if (version != kFormatVersion && version != kLegacyV4FormatVersion &&
+        version != kLegacyV3FormatVersion &&
+        version != kLegacyV2FormatVersion &&
         version != kLegacyV1FormatVersion) {
         error = line_label(index) +
-                "不支持的数据格式版本（当前支持 library-data 3，可读取 "
-                "library-data 1、2）：" +
+                "不支持的数据格式版本（当前支持 library-data 5，可读取 "
+                "library-data 1、2、3、4）：" +
                 lines[index];
         return false;
     }
     const bool hasCategories = version >= kLegacyV2FormatVersion;
-    const bool hasCopyMetadata = version >= kFormatVersion;
+    const bool hasCopyMetadata = version >= kLegacyV3FormatVersion;
+    LoanRenewalFormat renewalFormat = LoanRenewalFormat::None;
+    if (version == kLegacyV4FormatVersion) {
+        renewalFormat = LoanRenewalFormat::V4Single;
+    } else if (version >= kFormatVersion) {
+        renewalFormat = LoanRenewalFormat::V5List;
+    }
     snapshot.legacyV1 = version == kLegacyV1FormatVersion;
     ++index;
 
@@ -404,7 +539,8 @@ bool parse_library_text(const std::string& content, LibrarySnapshot& snapshot,
         return false;
     }
     if (!read_section_header(lines, index, "loans", count, error) ||
-        !parse_loans_section(lines, index, count, snapshot, error)) {
+        !parse_loans_section(lines, index, count, renewalFormat, snapshot,
+                             error)) {
         return false;
     }
 
@@ -466,7 +602,13 @@ std::string build_content(const Library& library) {
             << (loan.returnedOn.has_value()
                     ? date_util::format(*loan.returnedOn)
                     : std::string("-"))
-            << '\n';
+            << ' ' << loan.renewals.size();
+        for (const Renewal& renewal : loan.renewals) {
+            out << ' ' << date_util::format(renewal.renewedOn) << ' '
+                << date_util::format(renewal.previousDueOn) << ' '
+                << date_util::format(renewal.newDueOn);
+        }
+        out << '\n';
     }
 
     out << kEndMarker << '\n';

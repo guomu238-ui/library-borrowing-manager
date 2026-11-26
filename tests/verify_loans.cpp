@@ -1,6 +1,7 @@
 #include <cstddef>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #include "model/library.h"
 #include "util/date.h"
@@ -958,6 +959,517 @@ void checkCopyMetadata() {
           "馆藏元数据：修改已借出馆藏不改变借阅记录与借还状态");
 }
 
+void checkRenewals() {
+    Library library;
+    int bookId = 0;
+    library.addBook("续借之书", "作者", "R-1", &bookId);
+    int copyA = 0;
+    int copyB = 0;
+    library.addCopy(bookId, &copyA);
+    library.addCopy(bookId, &copyB);
+    int readerId = 0;
+    library.addReader("续借读者", &readerId);
+
+    // 借出 2026-01-10 -> 初始应还 2026-02-09（剩余 15 天窗口从 2026-01-25 开放）
+    int loanId = 0;
+    check(library.borrowBook(readerId, copyA, makeDate(2026, 1, 10), &loanId) ==
+              BorrowLoanStatus::Ok,
+          "续借：准备借阅记录");
+    const std::size_t loansBefore = library.loans().size();
+
+    // 边界：剩余 20 天、16 天 -> NotYetOpen；剩余 15 天、1 天、0 天 -> 可续借；-1 天 -> ReaderHasOverdue
+    const RenewalEligibility rem20 =
+        library.renewalEligibility(loanId, makeDate(2026, 1, 20));
+    check(!rem20.eligible && rem20.status == RenewalEligibilityStatus::NotYetOpen &&
+              rem20.daysUntilDue == 20 &&
+              date_util::compare(rem20.openOn, makeDate(2026, 1, 25)) == 0,
+          "续借窗口：剩余 20 天尚未开放且返回正确开放日期");
+    const RenewalEligibility rem16 =
+        library.renewalEligibility(loanId, makeDate(2026, 1, 24));
+    check(!rem16.eligible && rem16.status == RenewalEligibilityStatus::NotYetOpen &&
+              rem16.daysUntilDue == 16 &&
+              date_util::compare(rem16.openOn, makeDate(2026, 1, 25)) == 0,
+          "续借窗口：剩余 16 天拒绝");
+    check(library.renewLoan(loanId, makeDate(2026, 1, 24)) ==
+              RenewalEligibilityStatus::NotYetOpen,
+          "续借窗口：剩余 16 天实际续借被拒绝且不占次数");
+    check(library.findLoan(loanId)->renewals.empty(),
+          "续借窗口：拒绝后事件列表仍为空");
+
+    const RenewalEligibility rem15 =
+        library.renewalEligibility(loanId, makeDate(2026, 1, 25));
+    check(rem15.eligible && rem15.daysUntilDue == 15 &&
+              date_util::compare(rem15.currentDueOn, makeDate(2026, 2, 9)) == 0 &&
+              date_util::compare(rem15.newDueOn, makeDate(2026, 3, 11)) == 0,
+          "续借窗口：剩余 15 天开放，新应还=旧应还+30");
+    check(library.renewalEligibility(loanId, makeDate(2026, 2, 8)).eligible,
+          "续借窗口：剩余 1 天允许");
+    check(library.renewalEligibility(loanId, makeDate(2026, 2, 9)).eligible,
+          "续借窗口：剩余 0 天（应还当天）允许");
+    check(library.renewalEligibility(loanId, makeDate(2026, 2, 10)).status ==
+              RenewalEligibilityStatus::ReaderHasOverdue,
+          "续借窗口：剩余 -1 天（次日逾期）拒绝");
+
+    // 第一次在剩余 15 天（2026-01-25）续借成功 -> 新应还 2026-03-11
+    check(library.renewLoan(loanId, makeDate(2026, 1, 25)) ==
+              RenewalEligibilityStatus::Ok,
+          "续借：第一次在剩余 15 天续借成功");
+    const Loan* renewed = library.findLoan(loanId);
+    check(renewed != nullptr && renewed->renewals.size() == 1,
+          "续借：第一次续借后记录 1 条事件");
+    check(renewed != nullptr &&
+              date_util::compare(renewed->dueOn, makeDate(2026, 3, 11)) == 0 &&
+              date_util::compare(renewed->borrowedOn,
+                                 makeDate(2026, 1, 10)) == 0 &&
+              renewed->id == loanId && renewed->readerId == readerId &&
+              renewed->copyId == copyA,
+          "续借：借出日期、编号、读者、馆藏不变，dueOn 为第一次新应还");
+    check(renewed != nullptr && renewed->renewals.size() == 1 &&
+              date_util::compare(renewed->renewals[0].renewedOn,
+                                 makeDate(2026, 1, 25)) == 0 &&
+              date_util::compare(renewed->renewals[0].previousDueOn,
+                                 makeDate(2026, 2, 9)) == 0 &&
+              date_util::compare(renewed->renewals[0].newDueOn,
+                                 makeDate(2026, 3, 11)) == 0,
+          "续借：第一次续借日期与前后应还日期正确");
+    check(library.loans().size() == loansBefore,
+          "续借：不生成新借阅记录");
+
+    // 首次续借后剩余 45 天，立即再次尝试必须被拒且不消耗第二次
+    const RenewalEligibility immediateSecond =
+        library.renewalEligibility(loanId, makeDate(2026, 1, 25));
+    check(!immediateSecond.eligible &&
+              immediateSecond.status == RenewalEligibilityStatus::NotYetOpen &&
+              immediateSecond.daysUntilDue == 45 &&
+              date_util::compare(immediateSecond.openOn,
+                                 makeDate(2026, 2, 24)) == 0,
+          "续借：首次续借后剩余 45 天，不能连续二次续借");
+    check(library.renewLoan(loanId, makeDate(2026, 1, 25)) ==
+              RenewalEligibilityStatus::NotYetOpen &&
+              library.findLoan(loanId)->renewals.size() == 1,
+          "续借：连续二次续借拒绝且不消耗第二次");
+    check(library.renewLoan(loanId, makeDate(2026, 1, 24)) ==
+              RenewalEligibilityStatus::InvalidDate,
+          "续借：第二次续借日期早于第一次续借日期拒绝");
+
+    // 进入第二个 15 天窗口（2026-03-11 前 15 天为 2026-02-24），第二次续借成功 -> 2026-04-10（原借出日 + 90 天）
+    check(library.renewLoan(loanId, makeDate(2026, 2, 23)) ==
+              RenewalEligibilityStatus::NotYetOpen,
+          "续借：第二窗口剩余 16 天拒绝");
+    check(library.renewLoan(loanId, makeDate(2026, 2, 24)) ==
+              RenewalEligibilityStatus::Ok,
+          "续借：第二窗口剩余 15 天第二次续借成功");
+    renewed = library.findLoan(loanId);
+    check(renewed != nullptr && renewed->renewals.size() == 2 &&
+              date_util::compare(renewed->dueOn, makeDate(2026, 4, 10)) == 0 &&
+              date_util::diffDays(renewed->borrowedOn, renewed->dueOn) == 90,
+          "续借：两次续借后最终应还为原借出日起 90 天");
+    check(renewed != nullptr && renewed->renewals.size() == 2 &&
+              date_util::compare(renewed->renewals[1].renewedOn,
+                                 makeDate(2026, 2, 24)) == 0 &&
+              date_util::compare(renewed->renewals[1].previousDueOn,
+                                 makeDate(2026, 3, 11)) == 0 &&
+              date_util::compare(renewed->renewals[1].newDueOn,
+                                 makeDate(2026, 4, 10)) == 0,
+          "续借：第二次事件记录完整且与第一次衔接");
+
+    // 第三次续借即使进入窗口也必须被次数上限拒绝
+    check(library.renewalEligibility(loanId, makeDate(2026, 4, 1)).status ==
+              RenewalEligibilityStatus::RenewalLimitReached,
+          "续借：已满 2 次资格查询返回次数已满");
+    check(library.renewLoan(loanId, makeDate(2026, 4, 1)) ==
+              RenewalEligibilityStatus::RenewalLimitReached &&
+              library.findLoan(loanId)->renewals.size() == 2,
+          "续借：第三次续借被拒绝且次数不变");
+
+    // 归还不能早于最后一次续借日期，同日可归还
+    check(library.returnBook(loanId, makeDate(2026, 2, 23)) ==
+              ReturnLoanStatus::ReturnBeforeRenewal,
+          "续借：归还早于最后一次续借日期拒绝");
+
+    int loanB = 0;
+    library.borrowBook(readerId, copyB, makeDate(2026, 2, 5), &loanB);
+    check(library.renewalEligibility(loanB, makeDate(2026, 3, 7)).eligible,
+          "续借：应还当天允许续借");
+    check(library.renewalEligibility(loanB, makeDate(2026, 3, 8)).status ==
+              RenewalEligibilityStatus::ReaderHasOverdue,
+          "续借：应还次日起读者逾期，拒绝续借");
+    library.returnBook(loanB, makeDate(2026, 3, 5));
+    check(library.renewalEligibility(loanB, makeDate(2026, 3, 5)).status ==
+              RenewalEligibilityStatus::AlreadyReturned,
+          "续借：已归还记录拒绝续借");
+
+    check(library.returnBook(loanId, makeDate(2026, 3, 1)) ==
+              ReturnLoanStatus::Ok,
+          "续借：归还已两次续借的记录");
+    int loanC = 0;
+    check(library.borrowBook(readerId, copyA, makeDate(2026, 3, 2), &loanC) ==
+              BorrowLoanStatus::Ok,
+          "续借：同册归还后再借生成新记录");
+    check(library.findLoan(loanC)->renewals.empty(),
+          "续借：归还再借的新记录续借次数为 0");
+    check(library.renewLoan(loanC, makeDate(2026, 3, 20)) ==
+              RenewalEligibilityStatus::Ok,
+          "续借：新记录进入窗口后可续借");
+    check(library.returnBook(loanC, makeDate(2026, 3, 20)) ==
+              ReturnLoanStatus::Ok,
+          "续借：续借后同日可归还");
+    const Loan* loanCObject = library.findLoan(loanC);
+    check(loanCObject != nullptr && loanCObject->returnedOn.has_value() &&
+              loanCObject->renewals.size() == 1,
+          "续借：归还后旧续借事件仍保留");
+
+    // 冻结判定使用最终应还日期（含两次续借）
+    Library freezeLib;
+    int freezeBook = 0;
+    freezeLib.addBook("续借冻结书", "作者", "R-4", &freezeBook);
+    int freezeCopy = 0;
+    freezeLib.addCopy(freezeBook, &freezeCopy);
+    int freezeReader = 0;
+    freezeLib.addReader("续借冻结读者", &freezeReader);
+    int freezeLoan = 0;
+    freezeLib.borrowBook(freezeReader, freezeCopy, makeDate(2026, 3, 1), &freezeLoan);
+    // 初始应还 2026-03-31 -> 2026-03-20（剩 11 天）续借1 -> 2026-04-30
+    // -> 2026-04-20（剩 10 天）续借2 -> 2026-05-30
+    check(freezeLib.renewLoan(freezeLoan, makeDate(2026, 3, 20)) ==
+              RenewalEligibilityStatus::Ok,
+          "续借冻结：第一次续借成功");
+    check(freezeLib.renewLoan(freezeLoan, makeDate(2026, 4, 20)) ==
+              RenewalEligibilityStatus::Ok,
+          "续借冻结：第二次续借成功");
+    check(freezeLib.borrowEligibility(freezeReader, makeDate(2026, 4, 1)).status ==
+              BorrowEligibilityStatus::Ok,
+          "续借冻结：原应还次日不冻结");
+    check(freezeLib.borrowEligibility(freezeReader, makeDate(2026, 5, 1)).status ==
+              BorrowEligibilityStatus::Ok,
+          "续借冻结：第一次新应还次日不冻结");
+    check(freezeLib.borrowEligibility(freezeReader, makeDate(2026, 5, 30)).status ==
+              BorrowEligibilityStatus::Ok,
+          "续借冻结：最终应还当天不冻结");
+    check(freezeLib.borrowEligibility(freezeReader, makeDate(2026, 5, 31)).status ==
+              BorrowEligibilityStatus::HasOverdue,
+          "续借冻结：最终应还次日起冻结");
+    check(freezeLib.returnBook(freezeLoan, makeDate(2026, 5, 31)) ==
+              ReturnLoanStatus::Ok,
+          "续借冻结：逾期后归还成功");
+    check(freezeLib.borrowEligibility(freezeReader, makeDate(2026, 5, 31)).status ==
+              BorrowEligibilityStatus::Ok,
+          "续借冻结：归还后解除冻结");
+
+    Library partialLib;
+    int partialBook = 0;
+    partialLib.addBook("多册逾期书", "作者", "R-5", &partialBook);
+    int pc1 = 0;
+    int pc2 = 0;
+    int pc3 = 0;
+    partialLib.addCopy(partialBook, &pc1);
+    partialLib.addCopy(partialBook, &pc2);
+    partialLib.addCopy(partialBook, &pc3);
+    int partialReader = 0;
+    partialLib.addReader("多册逾期读者", &partialReader);
+    int pl1 = 0;
+    int pl2 = 0;
+    int pl3 = 0;
+    partialLib.borrowBook(partialReader, pc1, makeDate(2026, 1, 1), &pl1);
+    partialLib.borrowBook(partialReader, pc2, makeDate(2026, 1, 1), &pl2);
+    // pl3 借出 2026-01-20 -> 应还 2026-02-19，在 2026-02-10 时剩余 9 天（在窗口内）
+    partialLib.borrowBook(partialReader, pc3, makeDate(2026, 1, 20), &pl3);
+    check(partialLib.renewalEligibility(pl3, makeDate(2026, 2, 10)).status ==
+              RenewalEligibilityStatus::ReaderHasOverdue,
+          "续借逾期：两册逾期时拒绝续借未逾期记录");
+    partialLib.returnBook(pl1, makeDate(2026, 2, 10));
+    check(partialLib.renewalEligibility(pl3, makeDate(2026, 2, 10)).status ==
+              RenewalEligibilityStatus::ReaderHasOverdue,
+          "续借逾期：还一册仍有逾期时继续拒绝");
+    partialLib.returnBook(pl2, makeDate(2026, 2, 10));
+    check(partialLib.renewalEligibility(pl3, makeDate(2026, 2, 10)).eligible,
+          "续借逾期：全部还清且在窗口内可续借");
+
+    Library dateLibrary;
+    int dateBook = 0;
+    dateLibrary.addBook("日期书", "作者", "R-2", &dateBook);
+    int dateCopy = 0;
+    dateLibrary.addCopy(dateBook, &dateCopy);
+    int dateReader = 0;
+    dateLibrary.addReader("日期读者", &dateReader);
+    int dateLoan = 0;
+    dateLibrary.borrowBook(dateReader, dateCopy, makeDate(2026, 3, 1), &dateLoan);
+    check(dateLibrary.renewLoan(dateLoan, makeDate(2026, 2, 30)) ==
+              RenewalEligibilityStatus::InvalidDate,
+          "续借：非法日期拒绝");
+    check(dateLibrary.renewLoan(dateLoan, makeDate(2026, 2, 28)) ==
+              RenewalEligibilityStatus::InvalidDate,
+          "续借：续借日期早于借出日期拒绝");
+    check(dateLibrary.findLoan(dateLoan) != nullptr &&
+              date_util::compare(dateLibrary.findLoan(dateLoan)->dueOn,
+                                 makeDate(2026, 3, 31)) == 0,
+          "续借：拒绝后状态不变");
+
+    check(dateLibrary.renewLoan(999, makeDate(2026, 3, 20)) ==
+              RenewalEligibilityStatus::LoanNotFound,
+          "续借：不存在记录拒绝");
+    int otherReader = 0;
+    dateLibrary.addReader("他人", &otherReader);
+    check(dateLibrary.renewalEligibility(dateLoan, makeDate(2026, 3, 20))
+                  .eligible,
+          "续借：记录本人窗口内可续借");
+
+    Library returnLib;
+    int rb = 0;
+    returnLib.addBook("归还书", "作者", "R-3", &rb);
+    int rc = 0;
+    returnLib.addCopy(rb, &rc);
+    int rd = 0;
+    returnLib.addReader("归还读者", &rd);
+    int rl = 0;
+    returnLib.borrowBook(rd, rc, makeDate(2026, 1, 1), &rl);
+    // 2026-01-31 应还，2026-01-20 剩 11 天在窗口内
+    check(returnLib.renewLoan(rl, makeDate(2026, 1, 20)) ==
+              RenewalEligibilityStatus::Ok,
+          "续借归还：窗口内续借成功");
+    check(returnLib.returnBook(rl, makeDate(2026, 1, 15)) ==
+              ReturnLoanStatus::ReturnBeforeRenewal,
+          "续借：归还早于续借日期拒绝");
+    check(returnLib.returnBook(rl, makeDate(2026, 1, 20)) ==
+              ReturnLoanStatus::Ok,
+          "续借：续借当天可归还");
+
+    Library limitLib;
+    int lb = 0;
+    limitLib.addBook("上限书", "作者", "R-4", &lb);
+    int l1 = 0;
+    int l2 = 0;
+    int l3 = 0;
+    limitLib.addCopy(lb, &l1);
+    limitLib.addCopy(lb, &l2);
+    limitLib.addCopy(lb, &l3);
+    int lr = 0;
+    limitLib.addReader("上限读者", &lr);
+    int la = 0;
+    int lb2 = 0;
+    int lc2 = 0;
+    limitLib.borrowBook(lr, l1, makeDate(2026, 1, 1), &la);
+    limitLib.borrowBook(lr, l2, makeDate(2026, 1, 1), &lb2);
+    limitLib.borrowBook(lr, l3, makeDate(2026, 1, 1), &lc2);
+    check(limitLib.borrowEligibility(lr, makeDate(2026, 1, 20)).status ==
+              BorrowEligibilityStatus::LimitReached,
+          "续借：借满 3 册无法借新书");
+    check(limitLib.renewLoan(la, makeDate(2026, 1, 20)) ==
+              RenewalEligibilityStatus::Ok,
+          "续借：借满但无逾期且在窗口内仍可续借");
+    check(limitLib.activeLoanCount(lr) == 3,
+          "续借：续借不增加在借册数");
+
+    Library overflowLib;
+    int ob = 0;
+    overflowLib.addBook("边界书", "作者", "R-5", &ob);
+    int oc = 0;
+    overflowLib.addCopy(ob, &oc);
+    int oreader = 0;
+    overflowLib.addReader("边界读者", &oreader);
+    int oloan = 0;
+    overflowLib.borrowBook(oreader, oc, makeDate(9999, 12, 1), &oloan);
+    check(overflowLib.renewalEligibility(oloan, makeDate(9999, 12, 20)).status ==
+              RenewalEligibilityStatus::DueDateOutOfRange,
+          "续借：新应还超范围拒绝");
+    check(overflowLib.renewLoan(oloan, makeDate(9999, 12, 20)) ==
+              RenewalEligibilityStatus::DueDateOutOfRange,
+          "续借：越界续借失败");
+    check(date_util::compare(overflowLib.findLoan(oloan)->dueOn,
+                             makeDate(9999, 12, 31)) == 0,
+          "续借：越界后应还日期不变");
+}
+
+void checkReaderSearchAndReturnLookup() {
+    Library library;
+    int readerZhang = 0;
+    int readerLi = 0;
+    int readerZhangWei = 0;
+    int readerAlice = 0;
+    check(library.addReader("张三", &readerZhang) == AddReaderStatus::Ok,
+          "读者搜索：登记张三");
+    check(library.addReader("李四", &readerLi) == AddReaderStatus::Ok,
+          "读者搜索：登记李四");
+    check(library.addReader("张伟", &readerZhangWei) == AddReaderStatus::Ok,
+          "读者搜索：登记张伟");
+    check(library.addReader("Alice", &readerAlice) == AddReaderStatus::Ok,
+          "读者搜索：登记 Alice");
+
+    const std::vector<Reader> zhang = library.searchReadersByName("张");
+    check(zhang.size() == 2 && zhang[0].id == readerZhang &&
+              zhang[1].id == readerZhangWei,
+          "读者搜索：中文子串命中并按编号升序");
+
+    const std::vector<Reader> padded = library.searchReadersByName(" 张 ");
+    check(padded.size() == 2, "读者搜索：关键词首尾空白被裁剪");
+
+    const std::vector<Reader> alice = library.searchReadersByName(" alice ");
+    check(alice.size() == 1 && alice[0].id == readerAlice,
+          "读者搜索：ASCII 关键词忽略大小写");
+
+    check(library.searchReadersByName("   ").empty(),
+          "读者搜索：空白关键词返回空");
+    check(library.searchReadersByName("不存在").empty(),
+          "读者搜索：无匹配返回空");
+
+    // 姓名完全相同的两名读者都要返回，由界面按编号选择，不能自动合并。
+    int readerZhang2 = 0;
+    check(library.addReader("张三", &readerZhang2) == AddReaderStatus::Ok,
+          "读者搜索：登记同名张三");
+    const std::vector<Reader> sameName = library.searchReadersByName("张三");
+    check(sameName.size() == 2 && sameName[0].id == readerZhang &&
+              sameName[1].id == readerZhang2,
+          "读者搜索：同名读者全部返回");
+
+    int bookId = 0;
+    check(library.addBook("三体", "刘慈欣", "978-7-5366-9293-8", &bookId) ==
+              AddBookStatus::Ok,
+          "馆藏归还定位：登记书籍");
+    int copy1 = 0;
+    int copy2 = 0;
+    check(library.addCopy(bookId, &copy1) == AddCopyStatus::Ok,
+          "馆藏归还定位：登记馆藏 1");
+    check(library.addCopy(bookId, &copy2) == AddCopyStatus::Ok,
+          "馆藏归还定位：登记馆藏 2");
+    check(library.findActiveLoanByCopy(copy1) == nullptr,
+          "馆藏归还定位：未借出时返回空");
+
+    int loanId = 0;
+    check(library.borrowBook(readerZhang, copy1, makeDate(2026, 1, 31),
+                             &loanId) == BorrowLoanStatus::Ok,
+          "馆藏归还定位：借出馆藏 1");
+    const Loan* active = library.findActiveLoanByCopy(copy1);
+    check(active != nullptr && active->id == loanId,
+          "馆藏归还定位：返回当前未归还记录");
+    check(library.findActiveLoanByCopy(copy2) == nullptr,
+          "馆藏归还定位：其他册没有未归还记录");
+
+    check(library.returnBook(loanId, makeDate(2026, 2, 5)) ==
+              ReturnLoanStatus::Ok,
+          "馆藏归还定位：归还");
+    check(library.findActiveLoanByCopy(copy1) == nullptr,
+          "馆藏归还定位：归还后不再返回");
+}
+
+void checkActiveLoansOverview() {
+    Library empty;
+    const ActiveLoansOverview invalidDate =
+        empty.activeLoansOverview(makeDate(2026, 2, 30), false);
+    check(invalidDate.status == ActiveLoansOverviewStatus::InvalidDate &&
+              invalidDate.items.empty(),
+          "总览：非法统计日期返回 InvalidDate 且不伪造空正常结果");
+
+    const ActiveLoansOverview emptyOk =
+        empty.activeLoansOverview(makeDate(2026, 5, 1), false);
+    check(emptyOk.status == ActiveLoansOverviewStatus::Ok &&
+              emptyOk.activeLoanCount == 0 && emptyOk.activeReaderCount == 0 &&
+              emptyOk.overdueLoanCount == 0 &&
+              emptyOk.overdueReaderCount == 0 && emptyOk.items.empty(),
+          "总览：空库摘要全为 0");
+
+    Library library;
+    int b1 = 0;
+    int b2 = 0;
+    library.addBook("书甲", "作者", "OV-1", &b1);
+    library.addBook("书乙", "作者", "OV-2", &b2);
+    int c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0, c6 = 0;
+    library.addCopy(b1, &c1);
+    library.addCopy(b1, &c2);
+    library.addCopy(b1, &c3);
+    library.addCopy(b2, &c4);
+    library.addCopy(b2, &c5);
+    library.addCopy(b2, &c6);
+
+    int r1 = 0;
+    int r2 = 0;
+    int r3 = 0;
+    library.addReader("张三", &r1);
+    library.addReader("张三", &r2);  // 同名不同编号
+    library.addReader("李四", &r3);
+
+    // 1) 已归还历史（不应计入总览）
+    int returnedLoan = 0;
+    library.borrowBook(r1, c6, makeDate(2026, 1, 1), &returnedLoan);
+    library.returnBook(returnedLoan, makeDate(2026, 1, 10));
+    const ActiveLoansOverview onlyReturned =
+        library.activeLoansOverview(makeDate(2026, 3, 1), false);
+    check(onlyReturned.activeLoanCount == 0 && onlyReturned.items.empty(),
+          "总览：只有已归还历史时不计入未归还");
+
+    // 统计基准日设为 2026-03-01（非闰年；另测闰年 2024-02-29）
+    // 刻意打乱借出顺序以检验排序：
+    // loanA: r1, c1, 借 2026-01-31 -> 应还 2026-03-02（剩余 1 天）
+    // loanB: r1, c2, 借 2026-01-29 -> 应还 2026-02-28（逾期 1 天，r1 同时持 2 册）
+    // loanC: r2, c3, 借 2026-01-30 -> 应还 2026-03-01（今天应还，daysDelta=0）
+    // loanD: r2, c4, 借 2026-01-29 -> 应还 2026-02-28（与 loanB 同日逾期 1 天，但 loanId > loanB）
+    // loanE: r3, c5, 借 2025-12-20 -> 原应还 2026-01-19 -> 续借1(2026-01-10) -> 2026-02-18 -> 续借2(2026-02-10) -> 2026-03-20（未逾期，剩余 19 天）
+    int loanA = 0, loanB = 0, loanC = 0, loanD = 0, loanE = 0;
+    library.borrowBook(r1, c1, makeDate(2026, 1, 31), &loanA);
+    library.borrowBook(r1, c2, makeDate(2026, 1, 29), &loanB);
+    library.borrowBook(r2, c3, makeDate(2026, 1, 30), &loanC);
+    library.borrowBook(r2, c4, makeDate(2026, 1, 29), &loanD);
+    library.borrowBook(r3, c5, makeDate(2025, 12, 20), &loanE);
+    check(library.renewLoan(loanE, makeDate(2026, 1, 10)) ==
+              RenewalEligibilityStatus::Ok,
+          "总览：准备第一次续借");
+    check(library.renewLoan(loanE, makeDate(2026, 2, 10)) ==
+              RenewalEligibilityStatus::Ok,
+          "总览：准备第二次续借");
+
+    const date_util::Date asOf = makeDate(2026, 3, 1);
+    const ActiveLoansOverview allView = library.activeLoansOverview(asOf, false);
+    check(allView.status == ActiveLoansOverviewStatus::Ok &&
+              allView.activeLoanCount == 5 && allView.activeReaderCount == 3 &&
+              allView.overdueLoanCount == 2 &&
+              allView.overdueReaderCount == 2 && allView.items.size() == 5,
+          "总览：全库摘要去重（同名不同编号算 2 人、1 人 2 册算 1 人）与册数准确");
+    check(allView.items[0].loanId == loanB && allView.items[0].overdue &&
+              allView.items[0].daysDelta == 1 &&
+              allView.items[1].loanId == loanD && allView.items[1].overdue &&
+              allView.items[1].daysDelta == 1,
+          "总览：同日逾期按 loanId 升序且次日逾期 1 天");
+    check(allView.items[2].loanId == loanC && !allView.items[2].overdue &&
+              allView.items[2].daysDelta == 0,
+          "总览：应还当天不逾期且 daysDelta 为 0");
+    check(allView.items[3].loanId == loanA && !allView.items[3].overdue &&
+              allView.items[3].daysDelta == 1,
+          "总览：明天应还剩余 1 天");
+    check(allView.items[4].loanId == loanE && !allView.items[4].overdue &&
+              allView.items[4].daysDelta == 19 &&
+              date_util::compare(allView.items[4].dueOn,
+                                 makeDate(2026, 3, 20)) == 0,
+          "总览：两次续借使用最终应还日期，旧到期日已过但不误报逾期");
+
+    // 仅当前逾期视图：items 只含 2 条，但全库摘要保持不变
+    const ActiveLoansOverview overdueView =
+        library.activeLoansOverview(asOf, true);
+    check(overdueView.activeLoanCount == 5 &&
+              overdueView.activeReaderCount == 3 &&
+              overdueView.overdueLoanCount == 2 &&
+              overdueView.overdueReaderCount == 2 &&
+              overdueView.items.size() == 2 &&
+              overdueView.items[0].loanId == loanB &&
+              overdueView.items[1].loanId == loanD,
+          "总览：仅逾期视图筛选准确且全库摘要不变");
+
+    // 闰年跨月与 0001/9999 边界验证
+    Library leapLib;
+    int lb = 0, lc = 0, lr = 0, ll = 0;
+    leapLib.addBook("闰年书", "作者", "LEAP-1", &lb);
+    leapLib.addCopy(lb, &lc);
+    leapLib.addReader("闰年读者", &lr);
+    leapLib.borrowBook(lr, lc, makeDate(2024, 1, 30), &ll);  // 2024 闰年 +30天 = 2024-02-29
+    const ActiveLoansOverview leapDay =
+        leapLib.activeLoansOverview(makeDate(2024, 2, 29), false);
+    const ActiveLoansOverview leapNext =
+        leapLib.activeLoansOverview(makeDate(2024, 3, 1), true);
+    check(leapDay.items.size() == 1 && !leapDay.items[0].overdue &&
+              leapDay.items[0].daysDelta == 0 &&
+              leapNext.items.size() == 1 && leapNext.items[0].overdue &&
+              leapNext.items[0].daysDelta == 1,
+          "总览：闰年 2024-02-29 当天应还、3 月 1 日逾期 1 天");
+}
+
 }  // namespace
 
 int main() {
@@ -970,6 +1482,9 @@ int main() {
     checkCatalogSummary();
     checkBorrowBrowsing();
     checkCopyMetadata();
+    checkRenewals();
+    checkReaderSearchAndReturnLookup();
+    checkActiveLoansOverview();
 
     std::cout << "CHECKS: " << g_checks << "，FAILURES: " << g_failures
               << "\n";

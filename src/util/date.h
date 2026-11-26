@@ -133,4 +133,10 @@ inline int compare(const Date& a, const Date& b) {
     return 0;
 }
 
+// 返回从 from 到 to 经过的公历天数（to - from）；to 晚于 from 为正数，同日为 0。
+inline long long diffDays(const Date& from, const Date& to) {
+    return daysFromCivil(to.year, to.month, to.day) -
+           daysFromCivil(from.year, from.month, from.day);
+}
+
 }  // namespace date_util

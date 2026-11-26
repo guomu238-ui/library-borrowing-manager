@@ -5,6 +5,8 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "util/text.h"
 
@@ -450,6 +452,119 @@ std::vector<Book> Library::searchByAuthorInScope(
     return matches;
 }
 
+std::vector<Reader> Library::searchReadersByName(
+    const std::string& keyword) const {
+    std::vector<Reader> matches;
+    const std::string needle = text::toLowerAscii(text::trim(keyword));
+    if (needle.empty()) {
+        return matches;
+    }
+    for (const Reader& reader : readers_) {
+        if (text::toLowerAscii(reader.name).find(needle) !=
+            std::string::npos) {
+            matches.push_back(reader);
+        }
+    }
+    std::sort(matches.begin(), matches.end(),
+              [](const Reader& left, const Reader& right) {
+                  return left.id < right.id;
+              });
+    return matches;
+}
+
+const Loan* Library::findActiveLoanByCopy(int copyId) const noexcept {
+    for (const Loan& loan : loans_) {
+        if (loan.copyId == copyId && !loan.returnedOn.has_value()) {
+            return &loan;
+        }
+    }
+    return nullptr;
+}
+
+ActiveLoansOverview Library::activeLoansOverview(const date_util::Date& today,
+                                                 bool overdueOnly) const {
+    ActiveLoansOverview overview;
+    if (!date_util::isValid(today)) {
+        overview.status = ActiveLoansOverviewStatus::InvalidDate;
+        return overview;
+    }
+
+    // 一次性建立局部编号索引，避免逐条记录反复扫描读者、馆藏与书籍。
+    std::unordered_map<int, const Reader*> readerIndex;
+    readerIndex.reserve(readers_.size());
+    for (const Reader& reader : readers_) {
+        readerIndex.emplace(reader.id, &reader);
+    }
+    std::unordered_map<int, const BookCopy*> copyIndex;
+    copyIndex.reserve(copies_.size());
+    for (const BookCopy& copy : copies_) {
+        copyIndex.emplace(copy.id, &copy);
+    }
+    std::unordered_map<int, const Book*> bookIndex;
+    bookIndex.reserve(books_.size());
+    for (const Book& book : books_) {
+        bookIndex.emplace(book.id, &book);
+    }
+
+    std::unordered_set<int> activeReaders;
+    std::unordered_set<int> overdueReaders;
+
+    for (const Loan& loan : loans_) {
+        if (loan.returnedOn.has_value()) {
+            continue;
+        }
+        const bool overdue = isLoanOverdue(loan, today);
+        ++overview.activeLoanCount;
+        activeReaders.insert(loan.readerId);
+        if (overdue) {
+            ++overview.overdueLoanCount;
+            overdueReaders.insert(loan.readerId);
+        }
+        if (overdueOnly && !overdue) {
+            continue;
+        }
+
+        ActiveLoanOverviewItem item;
+        item.loanId = loan.id;
+        item.readerId = loan.readerId;
+        const auto readerIt = readerIndex.find(loan.readerId);
+        if (readerIt != readerIndex.end()) {
+            item.readerName = readerIt->second->name;
+        }
+        item.copyId = loan.copyId;
+        const auto copyIt = copyIndex.find(loan.copyId);
+        if (copyIt != copyIndex.end()) {
+            item.bookId = copyIt->second->bookId;
+            const auto bookIt = bookIndex.find(item.bookId);
+            if (bookIt != bookIndex.end()) {
+                item.bookTitle = bookIt->second->title;
+            }
+        }
+        item.borrowedOn = loan.borrowedOn;
+        item.dueOn = loan.dueOn;
+        item.overdue = overdue;
+        item.daysDelta = overdue ? date_util::diffDays(loan.dueOn, today)
+                                 : date_util::diffDays(today, loan.dueOn);
+        overview.items.push_back(std::move(item));
+    }
+
+    std::sort(overview.items.begin(), overview.items.end(),
+              [](const ActiveLoanOverviewItem& left,
+                 const ActiveLoanOverviewItem& right) {
+                  const int cmp = date_util::compare(left.dueOn, right.dueOn);
+                  if (cmp != 0) {
+                      return cmp < 0;
+                  }
+                  return left.loanId < right.loanId;
+              });
+
+    overview.status = ActiveLoansOverviewStatus::Ok;
+    overview.asOf = today;
+    overview.activeReaderCount = activeReaders.size();
+    overview.overdueReaderCount = overdueReaders.size();
+    return overview;
+}
+
 std::vector<BookCopy> Library::copiesOf(int bookId) const {
     std::vector<BookCopy> result;
     for (const BookCopy& copy : copies_) {
@@ -595,8 +710,106 @@ ReturnLoanStatus Library::returnBook(int loanId,
     if (date_util::compare(returnedOn, target->borrowedOn) < 0) {
         return ReturnLoanStatus::ReturnBeforeBorrow;
     }
+    // 发生续借后，归还日期不得早于最后一次续借日期，避免出现“先归还后续借”。
+    if (!target->renewals.empty() &&
+        date_util::compare(returnedOn, target->renewals.back().renewedOn) < 0) {
+        return ReturnLoanStatus::ReturnBeforeRenewal;
+    }
     target->returnedOn = returnedOn;
     return ReturnLoanStatus::Ok;
+}
+
+RenewalEligibility Library::renewalEligibility(
+    int loanId, const date_util::Date& renewedOn) const {
+    RenewalEligibility result;
+    if (!date_util::isValid(renewedOn)) {
+        result.status = RenewalEligibilityStatus::InvalidDate;
+        return result;
+    }
+    const Loan* loan = findLoan(loanId);
+    if (loan == nullptr) {
+        result.status = RenewalEligibilityStatus::LoanNotFound;
+        return result;
+    }
+    result.currentDueOn = loan->dueOn;
+    result.renewalCount = loan->renewals.size();
+    if (findReader(loan->readerId) == nullptr) {
+        result.status = RenewalEligibilityStatus::ReaderNotFound;
+        return result;
+    }
+    if (loan->returnedOn.has_value()) {
+        result.status = RenewalEligibilityStatus::AlreadyReturned;
+        return result;
+    }
+    if (loan->renewals.size() >= kMaxRenewals) {
+        result.status = RenewalEligibilityStatus::RenewalLimitReached;
+        return result;
+    }
+    if (date_util::compare(renewedOn, loan->borrowedOn) < 0) {
+        result.status = RenewalEligibilityStatus::InvalidDate;
+        return result;
+    }
+    if (!loan->renewals.empty() &&
+        date_util::compare(renewedOn, loan->renewals.back().renewedOn) < 0) {
+        result.status = RenewalEligibilityStatus::InvalidDate;
+        return result;
+    }
+
+    // 续借不能掩盖已经发生的逾期：本条记录或该读者其他未还记录
+    // 在续借当天严格晚于各自应还日期时，一律拒绝。
+    for (const Loan& other : loans_) {
+        if (other.readerId != loan->readerId ||
+            other.returnedOn.has_value()) {
+            continue;
+        }
+        if (date_util::compare(renewedOn, other.dueOn) > 0) {
+            result.status = RenewalEligibilityStatus::ReaderHasOverdue;
+            return result;
+        }
+    }
+
+    const long long remainingDays = date_util::diffDays(renewedOn, loan->dueOn);
+    result.daysUntilDue = remainingDays;
+    if (remainingDays > kRenewalWindowDays) {
+        result.status = RenewalEligibilityStatus::NotYetOpen;
+        result.openOn = date_util::addDays(loan->dueOn, -kRenewalWindowDays);
+        return result;
+    }
+
+    const date_util::Date newDueOn =
+        date_util::addDays(loan->dueOn, kRenewalExtendDays);
+    if (!date_util::isValid(newDueOn)) {
+        result.status = RenewalEligibilityStatus::DueDateOutOfRange;
+        return result;
+    }
+
+    result.eligible = true;
+    result.status = RenewalEligibilityStatus::Ok;
+    result.newDueOn = newDueOn;
+    return result;
+}
+
+RenewalEligibilityStatus Library::renewLoan(
+    int loanId, const date_util::Date& renewedOn) {
+    const RenewalEligibility eligibility =
+        renewalEligibility(loanId, renewedOn);
+    if (!eligibility.eligible) {
+        return eligibility.status;
+    }
+
+    for (Loan& loan : loans_) {
+        if (loan.id != loanId) {
+            continue;
+        }
+        Renewal renewal;
+        renewal.renewedOn = renewedOn;
+        renewal.previousDueOn = loan.dueOn;
+        renewal.newDueOn = eligibility.newDueOn;
+        loan.dueOn = eligibility.newDueOn;
+        loan.renewals.push_back(renewal);
+        return RenewalEligibilityStatus::Ok;
+    }
+    return RenewalEligibilityStatus::LoanNotFound;
 }
 
 bool Library::isCopyOnLoan(int copyId) const noexcept {
@@ -897,10 +1110,57 @@ bool Library::restoreFromSnapshot(const LibrarySnapshot& snapshot,
             error = where + " 的应还日期不合法。";
             return false;
         }
-        const date_util::Date expectedDue =
+        const date_util::Date firstDue =
             date_util::addDays(loan.borrowedOn, 30);
-        if (!date_util::isValid(expectedDue) ||
-            date_util::compare(expectedDue, loan.dueOn) != 0) {
+        if (!date_util::isValid(firstDue)) {
+            error = where + " 的应还日期不等于借出日期加 30 天。";
+            return false;
+        }
+        if (loan.renewals.size() > kMaxRenewals) {
+            error = where + " 的续借次数超过上限 " +
+                    std::to_string(kMaxRenewals) + " 次。";
+            return false;
+        }
+        if (!loan.renewals.empty()) {
+            date_util::Date expectedPreviousDue = firstDue;
+            date_util::Date minRenewedOn = loan.borrowedOn;
+            for (std::size_t idx = 0; idx < loan.renewals.size(); ++idx) {
+                const Renewal& renewal = loan.renewals[idx];
+                if (!date_util::isValid(renewal.renewedOn) ||
+                    !date_util::isValid(renewal.previousDueOn) ||
+                    !date_util::isValid(renewal.newDueOn)) {
+                    error = where + " 的续借事件日期不合法。";
+                    return false;
+                }
+                if (date_util::compare(renewal.previousDueOn,
+                                       expectedPreviousDue) != 0) {
+                    error = where +
+                            " 的续借事件延期前应还日期与前序应还日期不一致。";
+                    return false;
+                }
+                const date_util::Date extendedDue = date_util::addDays(
+                    renewal.previousDueOn, kRenewalExtendDays);
+                if (!date_util::isValid(extendedDue) ||
+                    date_util::compare(extendedDue, renewal.newDueOn) != 0) {
+                    error = where +
+                            " 的续借事件延期后应还日期不等于延期前应还日期加 30 天。";
+                    return false;
+                }
+                // 历史续借不追溯套用 15 天窗口，只校验日期顺序与未逾期续借。
+                if (date_util::compare(renewal.renewedOn, minRenewedOn) < 0 ||
+                    date_util::compare(renewal.renewedOn,
+                                       renewal.previousDueOn) > 0) {
+                    error = where + " 的续借日期不在允许的历史时间顺序范围内。";
+                    return false;
+                }
+                expectedPreviousDue = renewal.newDueOn;
+                minRenewedOn = renewal.renewedOn;
+            }
+            if (date_util::compare(expectedPreviousDue, loan.dueOn) != 0) {
+                error = where + " 的当前应还日期与最后一次续借事件不一致。";
+                return false;
+            }
+        } else if (date_util::compare(firstDue, loan.dueOn) != 0) {
             error = where + " 的应还日期不等于借出日期加 30 天。";
             return false;
         }
@@ -912,6 +1172,12 @@ bool Library::restoreFromSnapshot(const LibrarySnapshot& snapshot,
             if (date_util::compare(loan.returnedOn.value(),
                                    loan.borrowedOn) < 0) {
                 error = where + " 的归还日期早于借出日期。";
+                return false;
+            }
+            if (!loan.renewals.empty() &&
+                date_util::compare(loan.returnedOn.value(),
+                                   loan.renewals.back().renewedOn) < 0) {
+                error = where + " 的归还日期早于最后一次续借日期。";
                 return false;
             }
         } else {

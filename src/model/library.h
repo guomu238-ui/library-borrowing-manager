@@ -183,7 +183,77 @@ enum class ReturnLoanStatus {
     LoanNotFound,
     AlreadyReturned,
     ReturnBeforeBorrow,
+    // 归还日期早于该记录已经发生的续借日期。
+    ReturnBeforeRenewal,
     InvalidDate,
+};
+
+// 每条借阅记录最多成功续借次数、续借开放窗口（距当前应还日剩余天数）与每次延长天数。
+inline constexpr std::size_t kMaxRenewals = 2;
+inline constexpr int kRenewalWindowDays = 15;
+inline constexpr int kRenewalExtendDays = 30;
+
+// 续借资格查询的结果。eligible 为真时 currentDueOn 是当前应还日期、
+// newDueOn 是续借后的应还日期；status 为 NotYetOpen 时 daysUntilDue 与
+// openOn 标明距离应还日剩余天数和最早可续借日期。
+enum class RenewalEligibilityStatus {
+    Ok,
+    LoanNotFound,
+    ReaderNotFound,
+    AlreadyReturned,
+    // 已达到最大续借次数（kMaxRenewals）。
+    RenewalLimitReached,
+    // 距离当前应还日期仍超过 kRenewalWindowDays 天，尚未开放续借。
+    NotYetOpen,
+    // 该读者有任意一册未归还且已逾期的记录（含本条记录本身逾期）。
+    ReaderHasOverdue,
+    // 续借日期不合法，或早于本次借出日期或最后一次续借日期。
+    InvalidDate,
+    // 当前应还日期加 30 天后超出 0001-01-01～9999-12-31。
+    DueDateOutOfRange,
+};
+
+struct RenewalEligibility {
+    bool eligible = false;
+    RenewalEligibilityStatus status = RenewalEligibilityStatus::Ok;
+    std::size_t renewalCount = 0;  // 当前已续借次数
+    long long daysUntilDue = 0;    // 距离当前应还日期剩余天数（dueOn - renewedOn）
+    date_util::Date openOn;        // 最早开放续借日期（NotYetOpen 时有效）
+    date_util::Date currentDueOn;  // 当前应还日期
+    date_util::Date newDueOn;      // 续借后的应还日期
+};
+
+// 全库在借与逾期只读总览的状态与条目。
+// 不写入数据文件，不重放历史，按当前存储状态与指定日期实时计算。
+enum class ActiveLoansOverviewStatus {
+    Ok,
+    InvalidDate,
+};
+
+struct ActiveLoanOverviewItem {
+    int loanId = 0;
+    int readerId = 0;
+    std::string readerName;
+    int copyId = 0;
+    int bookId = 0;
+    std::string bookTitle;
+    date_util::Date borrowedOn;
+    date_util::Date dueOn;
+    bool overdue = false;
+    // overdue 为真时是逾期天数（严格大于 0）；为假时是剩余天数（大于等于 0，0 表示今天应还）。
+    long long daysDelta = 0;
+};
+
+struct ActiveLoansOverview {
+    ActiveLoansOverviewStatus status = ActiveLoansOverviewStatus::InvalidDate;
+    date_util::Date asOf;
+    // 以下四项始终为全库摘要，不随 overdueOnly 筛选变化；人数按 readerId 去重。
+    std::size_t activeLoanCount = 0;
+    std::size_t activeReaderCount = 0;
+    std::size_t overdueLoanCount = 0;
+    std::size_t overdueReaderCount = 0;
+    // 按当前筛选结果列出，按当前应还日期升序、同日按借阅编号升序排列。
+    std::vector<ActiveLoanOverviewItem> items;
 };
 
 // 持久化层使用的完整快照。加载时先把它校验通过，再整体替换内存内容；
@@ -299,9 +369,23 @@ public:
     LoanDisplayState loanDisplayState(const Loan& loan,
                                       const date_util::Date& today) const noexcept;
 
-    // 还书：只允许归还尚未归还的记录；归还日期不得早于借出日期。
-    // 失败时不修改原记录。
+    // 还书：只允许归还尚未归还的记录；归还日期不得早于借出日期，
+    // 也不得早于已经发生的续借日期（同日允许）。失败时不修改原记录。
     ReturnLoanStatus returnBook(int loanId, const date_util::Date& returnedOn);
+
+    // 续借资格查询：以 renewedOn 为续借当天，返回能否续借、原因，
+    // 以及当前与续借后的应还日期（未开放时附带剩余天数与最早开放日期）。只读、无副作用。
+    // 规则：未归还、已续借次数小于 kMaxRenewals（2 次）、距离当前应还日期剩余
+    // 0～kRenewalWindowDays（15）天、不早于借出日期或最后一次续借日期、
+    // 该读者无任何逾期未还记录、新应还日期仍在有效范围内。
+    RenewalEligibility renewalEligibility(int loanId,
+                                          const date_util::Date& renewedOn) const;
+
+    // 续借：再次执行资格判断，通过后把当前应还日期加 30 个日历日，
+    // 并记录续借日期、延期前应还日期与延期后应还日期。
+    // 不新增借阅记录、不消耗任何编号；失败时不修改任何状态。
+    RenewalEligibilityStatus renewLoan(int loanId,
+                                       const date_util::Date& renewedOn);
 
     const std::vector<Book>& books() const noexcept { return books_; }
     const std::vector<BookCopy>& copies() const noexcept { return copies_; }
@@ -342,6 +426,21 @@ public:
                                            const std::string& keyword) const;
     std::vector<Book> searchByAuthorInScope(int scopeCategoryId,
                                             const std::string& keyword) const;
+
+    // 按姓名关键词查找读者（只读）。关键词去首尾空白（普通空格与 U+3000）
+    // 后忽略 ASCII 大小写，支持中文子串；空白关键词返回空结果。
+    // 结果按读者编号升序返回，调用方据此展示并让管理员按编号选择。
+    std::vector<Reader> searchReadersByName(const std::string& keyword) const;
+
+    // 某册馆藏当前未归还的借阅记录（同一册至多一条未归还记录）；
+    // 没有未归还记录时返回 nullptr。只读，供“按馆藏编号归还”读取。
+    const Loan* findActiveLoanByCopy(int copyId) const noexcept;
+
+    // 全库未归还与当前逾期只读总览：today 非法时返回 InvalidDate。
+    // overdueOnly 为 false 返回全部未归还，为 true 只返回已逾期记录；
+    // 全库摘要始终统计全部未归还与逾期册数/人数（按 readerId 去重）。
+    ActiveLoansOverview activeLoansOverview(const date_util::Date& today,
+                                            bool overdueOnly = false) const;
 
     // 某本书下的所有馆藏副本。
     std::vector<BookCopy> copiesOf(int bookId) const;

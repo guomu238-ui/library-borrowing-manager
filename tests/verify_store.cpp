@@ -190,7 +190,13 @@ void testRoundTrip(const fs::path& root) {
     check(original.borrowBook(readerA, copyA, date(2026, 1, 1), &loanA) ==
               BorrowLoanStatus::Ok,
           "准备借阅记录");
-    check(original.returnBook(loanA, date(2026, 1, 10)) ==
+    check(original.renewLoan(loanA, date(2026, 1, 20)) ==
+              RenewalEligibilityStatus::Ok,
+          "准备第一次续借事件");
+    check(original.renewLoan(loanA, date(2026, 2, 20)) ==
+              RenewalEligibilityStatus::Ok,
+          "准备第二次续借事件");
+    check(original.returnBook(loanA, date(2026, 2, 25)) ==
               ReturnLoanStatus::Ok,
           "归还准备用记录");
 
@@ -199,7 +205,7 @@ void testRoundTrip(const fs::path& root) {
           "保存中文/引号/反斜杠数据：" + error);
 
     const std::string saved = readFileBytes(file);
-    check(saved.rfind("library-data 3\ncategories 6\n", 0) == 0,
+    check(saved.rfind("library-data 5\ncategories 6\n", 0) == 0,
           "保存文件以新格式标识与分类段开头");
     check(saved.find("\nbooks 2\n") != std::string::npos,
           "新格式保存书籍数量");
@@ -211,6 +217,11 @@ void testRoundTrip(const fs::path& root) {
           "v3 馆藏行保存入库日期与裁剪后的存放位置");
     check(saved.find("\n2 2 - \"\"\n") != std::string::npos,
           "未登记日期与空位置按 v3 格式写出");
+    check(saved.find("\n1 1 1 2026-01-01 2026-04-01 2026-02-25 2 "
+                     "2026-01-20 2026-01-31 2026-03-02 "
+                     "2026-02-20 2026-03-02 2026-04-01\n") !=
+              std::string::npos,
+          "v5 借阅行保存两条续借事件与前后应还日期");
 
     Library loaded;
     const storage::LoadOutcome outcome = storage::load_library(file, loaded);
@@ -235,9 +246,25 @@ void testRoundTrip(const fs::path& root) {
     if (fieldsMatch) {
         fieldsMatch = loaded.loans()[0].id == loanA &&
                       sameDate(loaded.loans()[0].borrowedOn, date(2026, 1, 1)) &&
+                      sameDate(loaded.loans()[0].dueOn, date(2026, 4, 1)) &&
                       loaded.loans()[0].returnedOn.has_value() &&
                       sameDate(loaded.loans()[0].returnedOn.value(),
-                               date(2026, 1, 10));
+                               date(2026, 2, 25));
+    }
+    if (fieldsMatch) {
+        fieldsMatch = loaded.loans()[0].renewals.size() == 2 &&
+                      sameDate(loaded.loans()[0].renewals[0].renewedOn,
+                               date(2026, 1, 20)) &&
+                      sameDate(loaded.loans()[0].renewals[0].previousDueOn,
+                               date(2026, 1, 31)) &&
+                      sameDate(loaded.loans()[0].renewals[0].newDueOn,
+                               date(2026, 3, 2)) &&
+                      sameDate(loaded.loans()[0].renewals[1].renewedOn,
+                               date(2026, 2, 20)) &&
+                      sameDate(loaded.loans()[0].renewals[1].previousDueOn,
+                               date(2026, 3, 2)) &&
+                      sameDate(loaded.loans()[0].renewals[1].newDueOn,
+                               date(2026, 4, 1));
     }
     if (fieldsMatch) {
         const BookCopy* first = loaded.findCopy(copyA);
@@ -307,21 +334,27 @@ void testLegacyV1Migration(const fs::path& root) {
               AddBookStatus::Ok,
           "v1 数据上可新增分类书籍");
     check(storage::save_library(file, loaded, error),
-          "保存 v1 数据成功升级为 v3：" + error);
+          "保存 v1 数据成功升级为 v5：" + error);
     const std::string upgraded = readFileBytes(file);
-    check(upgraded.rfind("library-data 3\ncategories 6\n", 0) == 0 &&
+    check(upgraded.rfind("library-data 5\ncategories 6\n", 0) == 0 &&
               upgraded.find("\nbooks 3\n") != std::string::npos,
-          "保存结果使用 v3 格式且分类不重复");
+          "保存结果使用 v5 格式且分类不重复");
     check(upgraded.find("\n1 1 - \"\"\n") != std::string::npos,
           "v1 升级后馆藏默认未登记日期与空位置");
+    check(upgraded.find("\n1 1 1 2026-01-01 2026-01-31 - 0\n") !=
+              std::string::npos,
+          "v1 升级后借阅记录写入 0 次续借且无占位符");
 
     Library reloaded;
     const storage::LoadOutcome again = storage::load_library(file, reloaded);
-    check(again.ok, "升级后的 v3 文件可重新加载：" + again.error);
+    check(again.ok, "升级后的 v5 文件可重新加载：" + again.error);
     check(reloaded.categories().size() == 6 &&
               reloaded.books().size() == 3 &&
               reloaded.books()[2].categoryId == 2,
           "升级重载后分类、书籍归类与预设数量一致");
+    check(reloaded.loans().size() == 1 &&
+              reloaded.loans()[0].renewals.empty(),
+          "v1 升级的借阅记录没有续借事件");
 }
 
 void testEmptyAndNonContiguous(const fs::path& root) {
@@ -592,9 +625,106 @@ void testCorruptFiles(const fs::path& root) {
         "v3 截断文件", "");
     loadFailsWithoutChanges(
         write("v3-version.txt",
-              "library-data 4\ncategories 1\n1 \"未分类\"\n"
+              "library-data 6\ncategories 1\n1 \"未分类\"\n"
               "books 0\ncopies 0\nreaders 0\nloans 0\nend\n"),
         "不支持的新版本", "版本");
+
+    const std::string v4Head =
+        "library-data 4\n"
+        "categories 1\n1 \"未分类\"\n"
+        "books 1\n1 1 \"T\" \"A\" \"I1\"\n"
+        "copies 1\n1 1 - \"\"\n"
+        "readers 1\n1 \"R\"\n"
+        "loans 1\n";
+    const std::string v4LoanPrefix = "1 1 1 2026-01-01 2026-03-02 - ";
+    loadFailsWithoutChanges(
+        write("v4-renewal-count.txt",
+              v4Head + v4LoanPrefix + "2 2026-01-05 2026-01-31 2026-03-02\nend\n"),
+        "v4 续借次数非法", "续借字段");
+    loadFailsWithoutChanges(
+        write("v4-zero-with-dates.txt",
+              v4Head + v4LoanPrefix + "0 2026-01-05 2026-01-31 2026-03-02\nend\n"),
+        "v4 次数 0 却带日期", "三个「-」");
+    loadFailsWithoutChanges(
+        write("v4-one-with-dash.txt",
+              v4Head + v4LoanPrefix + "1 - - -\nend\n"),
+        "v4 次数 1 缺少日期", "必须填写续借日期");
+    loadFailsWithoutChanges(
+        write("v4-bad-previous.txt",
+              v4Head + v4LoanPrefix + "1 2026-01-05 2026-02-01 2026-03-02\nend\n"),
+        "v4 延期前应还不等于借出加 30", "延期前应还日期");
+    loadFailsWithoutChanges(
+        write("v4-bad-new.txt",
+              v4Head + v4LoanPrefix + "1 2026-01-05 2026-01-31 2026-03-03\nend\n"),
+        "v4 延期后应还不等于延期前加 30", "延期后应还日期不等于");
+    loadFailsWithoutChanges(
+        write("v4-due-mismatch.txt",
+              v4Head + "1 1 1 2026-01-01 2026-03-05 - "
+                       "1 2026-01-05 2026-01-31 2026-03-02\nend\n"),
+        "v4 当前应还与事件不一致", "当前应还日期与最后一次续借事件不一致");
+    loadFailsWithoutChanges(
+        write("v4-renew-before-borrow.txt",
+              v4Head + "1 1 1 2026-01-01 2026-03-02 - "
+                       "1 2025-12-31 2026-01-31 2026-03-02\nend\n"),
+        "v4 续借日期早于借出", "续借日期不在允许的历史时间顺序范围内");
+    loadFailsWithoutChanges(
+        write("v4-return-before-renewal.txt",
+              v4Head + "1 1 1 2026-01-01 2026-03-02 2026-01-03 "
+                       "1 2026-01-05 2026-01-31 2026-03-02\nend\n"),
+        "v4 归还早于续借", "归还日期早于最后一次续借日期");
+    loadFailsWithoutChanges(
+        write("v4-extra-field.txt",
+              v4Head + v4LoanPrefix + "0 - - - extra\nend\n"),
+        "v4 借阅记录多余字段", "多余");
+
+    const std::string v5Head =
+        "library-data 5\n"
+        "categories 1\n1 \"未分类\"\n"
+        "books 1\n1 1 \"T\" \"A\" \"I1\"\n"
+        "copies 1\n1 1 - \"\"\n"
+        "readers 1\n1 \"R\"\n"
+        "loans 1\n";
+    loadFailsWithoutChanges(
+        write("v5-count-3.txt",
+              v5Head + "1 1 1 2026-01-01 2026-05-01 - 3 "
+                       "2026-01-20 2026-01-31 2026-03-02 "
+                       "2026-02-20 2026-03-02 2026-04-01 "
+                       "2026-03-20 2026-04-01 2026-05-01\nend\n"),
+        "v5 事件数量超过 2", "只允许 0、1 或 2");
+    loadFailsWithoutChanges(
+        write("v5-zero-extra.txt",
+              v5Head + "1 1 1 2026-01-01 2026-01-31 - 0 - - -\nend\n"),
+        "v5 次数 0 后带占位符", "多余");
+    loadFailsWithoutChanges(
+        write("v5-missing-event-date.txt",
+              v5Head + "1 1 1 2026-01-01 2026-04-01 - 2 "
+                       "2026-01-20 2026-01-31 2026-03-02 "
+                       "2026-02-20 2026-03-02\nend\n"),
+        "v5 第二条事件缺日期", "字段缺失");
+    loadFailsWithoutChanges(
+        write("v5-broken-chain.txt",
+              v5Head + "1 1 1 2026-01-01 2026-04-02 - 2 "
+                       "2026-01-20 2026-01-31 2026-03-02 "
+                       "2026-02-20 2026-03-03 2026-04-02\nend\n"),
+        "v5 两次续借日期链断裂", "延期前应还日期");
+    loadFailsWithoutChanges(
+        write("v5-second-before-first.txt",
+              v5Head + "1 1 1 2026-01-01 2026-04-01 - 2 "
+                       "2026-01-20 2026-01-31 2026-03-02 "
+                       "2026-01-19 2026-03-02 2026-04-01\nend\n"),
+        "v5 第二次续借早于第一次续借", "允许的历史时间顺序");
+    loadFailsWithoutChanges(
+        write("v5-due-mismatch.txt",
+              v5Head + "1 1 1 2026-01-01 2026-03-02 - 2 "
+                       "2026-01-20 2026-01-31 2026-03-02 "
+                       "2026-02-20 2026-03-02 2026-04-01\nend\n"),
+        "v5 当前应还与第二次事件不一致", "最后一次续借事件不一致");
+    loadFailsWithoutChanges(
+        write("v5-return-before-second.txt",
+              v5Head + "1 1 1 2026-01-01 2026-04-01 2026-02-19 2 "
+                       "2026-01-20 2026-01-31 2026-03-02 "
+                       "2026-02-20 2026-03-02 2026-04-01\nend\n"),
+        "v5 归还早于第二次续借", "归还日期早于最后一次续借日期");
 
     // UTF-8 BOM 是常见编辑器行为，应能正常加载。
     const fs::path bomFile =
@@ -1025,17 +1155,124 @@ void testV2Upgrade(const fs::path& root) {
     std::string error;
     check(loaded.addReader("升级读者", &readerId) == AddReaderStatus::Ok,
           "v2 数据上可新增读者");
-    check(storage::save_library(file, loaded, error), "v2 保存升级为 v3：" + error);
+    check(storage::save_library(file, loaded, error), "v2 保存升级为 v5：" + error);
     const std::string upgraded = readFileBytes(file);
-    check(upgraded.rfind("library-data 3\n", 0) == 0 &&
+    check(upgraded.rfind("library-data 5\n", 0) == 0 &&
               upgraded.find("\n1 1 - \"\"\n") != std::string::npos,
-          "v2 升级后为 v3 且馆藏元数据未知");
+          "v2 升级后为 v5 且馆藏元数据未知");
     Library reloaded;
     const storage::LoadOutcome again = storage::load_library(file, reloaded);
     check(again.ok && reloaded.readers().size() == 2 &&
               reloaded.findReader(2) != nullptr &&
               reloaded.findReader(2)->name == "升级读者",
-          "升级后的 v3 文件可重新加载：" + again.error);
+          "升级后的 v5 文件可重新加载：" + again.error);
+}
+
+void testV3Upgrade(const fs::path& root) {
+    const fs::path dir = root / "v3-upgrade";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path file = dir / "library.txt";
+    const std::string legacyV3 =
+        "library-data 3\n"
+        "categories 1\n"
+        "1 \"未分类\"\n"
+        "books 1\n"
+        "1 1 \"旧书\" \"作者\" \"ISBN-V3\"\n"
+        "copies 1\n"
+        "1 1 2024-02-29 \"三楼 A 架\"\n"
+        "readers 1\n"
+        "1 \"旧读者\"\n"
+        "loans 1\n"
+        "1 1 1 2026-01-01 2026-01-31 -\n"
+        "end\n";
+    writeFileBytes(file, legacyV3);
+
+    Library loaded;
+    const storage::LoadOutcome outcome = storage::load_library(file, loaded);
+    check(outcome.ok, "v3 文件可加载：" + outcome.error);
+    if (!outcome.ok) {
+        return;
+    }
+    check(readFileBytes(file) == legacyV3, "v3 只读加载不修改文件字节");
+    check(loaded.loans().size() == 1 && loaded.loans()[0].renewals.empty(),
+          "v3 借阅记录续借事件为空");
+
+    int readerId = 0;
+    std::string error;
+    loaded.addReader("升级读者", &readerId);
+    check(storage::save_library(file, loaded, error), "v3 保存升级为 v5：" + error);
+    const std::string upgraded = readFileBytes(file);
+    check(upgraded.rfind("library-data 5\n", 0) == 0 &&
+              upgraded.find("\n1 1 1 2026-01-01 2026-01-31 - 0\n") !=
+                  std::string::npos,
+          "v3 升级后借阅行写入 0 次续借且无占位符");
+    Library reloaded;
+    const storage::LoadOutcome again = storage::load_library(file, reloaded);
+    check(again.ok && reloaded.findLoan(1) != nullptr &&
+              reloaded.findLoan(1)->renewals.empty(),
+          "升级后的 v5 文件可重新加载：" + again.error);
+}
+
+void testV4EarlyRenewalUpgrade(const fs::path& root) {
+    const fs::path dir = root / "v4-upgrade";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path file = dir / "library.txt";
+    // 旧 v4 允许在借出第 5 天就续借（剩 26 天），新版本必须兼容加载且不追溯拒绝。
+    const std::string legacyV4 =
+        "library-data 4\n"
+        "categories 1\n"
+        "1 \"未分类\"\n"
+        "books 1\n"
+        "1 1 \"旧书V4\" \"作者\" \"ISBN-V4\"\n"
+        "copies 1\n"
+        "1 1 2024-02-29 \"二楼 B 架\"\n"
+        "readers 1\n"
+        "1 \"V4读者\"\n"
+        "loans 1\n"
+        "1 1 1 2026-01-01 2026-03-02 - 1 2026-01-05 2026-01-31 2026-03-02\n"
+        "end\n";
+    writeFileBytes(file, legacyV4);
+
+    Library loaded;
+    const storage::LoadOutcome outcome = storage::load_library(file, loaded);
+    check(outcome.ok, "旧 v4 早期续借文件可兼容加载：" + outcome.error);
+    if (!outcome.ok) {
+        return;
+    }
+    check(readFileBytes(file) == legacyV4, "v4 只读加载不修改文件字节");
+    check(loaded.loans().size() == 1 &&
+              loaded.loans()[0].renewals.size() == 1 &&
+              sameDate(loaded.loans()[0].renewals[0].renewedOn,
+                       date(2026, 1, 5)),
+          "v4 早期续借记录完整转换为 1 条事件");
+
+    // 该记录第二次续借仍受新 15 天窗口约束：2026-02-10 剩 20 天拒绝，2026-02-20 剩 10 天允许
+    check(loaded.renewalEligibility(1, date(2026, 2, 10)).status ==
+              RenewalEligibilityStatus::NotYetOpen,
+          "v4 升级前二次续借未入窗口被拒绝");
+    check(loaded.renewLoan(1, date(2026, 2, 20)) ==
+              RenewalEligibilityStatus::Ok,
+          "v4 早期续借记录进入第二窗口后可续借第二次");
+
+    std::string error;
+    check(storage::save_library(file, loaded, error),
+          "v4 保存升级为 v5：" + error);
+    const std::string upgraded = readFileBytes(file);
+    check(upgraded.rfind("library-data 5\n", 0) == 0 &&
+              upgraded.find("\n1 1 1 2026-01-01 2026-04-01 - 2 "
+                            "2026-01-05 2026-01-31 2026-03-02 "
+                            "2026-02-20 2026-03-02 2026-04-01\n") !=
+                  std::string::npos,
+          "v4 升级为 v5 后保留早期历史与第二次续借事件");
+
+    Library reloaded;
+    const storage::LoadOutcome again = storage::load_library(file, reloaded);
+    check(again.ok && reloaded.findLoan(1) != nullptr &&
+              reloaded.findLoan(1)->renewals.size() == 2 &&
+              sameDate(reloaded.findLoan(1)->dueOn, date(2026, 4, 1)),
+          "含早期历史的 v5 文件可再次加载：" + again.error);
 }
 
 }  // namespace
@@ -1046,6 +1283,8 @@ int main() {
     testRoundTrip(root);
     testLegacyV1Migration(root);
     testV2Upgrade(root);
+    testV3Upgrade(root);
+    testV4EarlyRenewalUpgrade(root);
     testEmptyAndNonContiguous(root);
     testOverduePersistence(root);
     testSaveFailure(root);
