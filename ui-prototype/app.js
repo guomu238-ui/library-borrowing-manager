@@ -2,6 +2,7 @@
   'use strict';
 
   function resolveDataMode(loc) {
+    if (global.LibraryLoginView) return global.LibraryLoginView.resolveMode(loc || global.location);
     var targetLoc = loc || (global && global.location) || null;
     var search = (targetLoc && targetLoc.search) || '';
     var explicit = '';
@@ -14,7 +15,8 @@
     if (explicit === 'demo') return 'demo';
     if (explicit === 'real') return 'real';
     if (targetLoc && (targetLoc.protocol === 'http:' || targetLoc.protocol === 'https:')) {
-      return 'real';
+      var host = String(targetLoc.hostname || '').toLowerCase();
+      return ['', '127.0.0.1', 'localhost', '[::1]', '::1'].indexOf(host) >= 0 ? 'real' : 'demo';
     }
     return 'demo';
   }
@@ -22,6 +24,10 @@
   // 模式选择先于依赖检查执行：真实模式下即便 HTTP 适配器缺失，也绝不切回演示模式。
   var DATA_MODE = resolveDataMode(global.location);
   var IS_REAL_MODE = DATA_MODE === 'real';
+  var workspaceActive = false;
+  var loginGate = null;
+  var demoView = null;
+  var demoPreview = null;
   var api = global.LibraryDataAccess || null;
   var httpApi = global.LibraryHttpDataAccess || null;
 
@@ -57,7 +63,7 @@
       title: '借还办理',
       subtitle: IS_REAL_MODE
         ? '本机 library.txt 真实借书、还书与续借办理（30 天借期与规则校验实时写盘）'
-        : '桌面端借出、按馆藏／借阅号归还与续借资格检查（只读确认预览）'
+        : '在浏览器演示沙盒中体验借出、归还与续借，确认后保存试玩进度'
     },
     fees: {
       title: '费用',
@@ -75,13 +81,13 @@
       title: '历史查询',
       subtitle: IS_REAL_MODE
         ? '只读查阅读者、书籍与馆藏副本的全生命周期借阅、续借事件与缴费分摊（含正常已还 0 元记录）'
-        : '完整历史查询（请在连接本机后端服务后查看真实历史明细）'
+        : '浏览演示读者、书籍与馆藏的完整借阅、续借及缴费流水'
     },
     backup: {
       title: '备份恢复',
       subtitle: IS_REAL_MODE
         ? '基于 SHA-256 校验的手动备份、自动恢复前保护与受控覆盖恢复'
-        : '手动备份与受控恢复（请在连接本机后端服务后执行真实备份恢复）'
+        : '导出浏览器演示快照，或重置初始演示数据；与本机正式备份独立'
     }
   };
 
@@ -124,6 +130,7 @@
     booksError: IS_REAL_MODE ? INIT_ERROR : null,
     categoriesData: null,
     booksData: null,
+    coversMap: {},
     booksSeq: 0,
     booksAbort: null,
     detailLoading: false,
@@ -132,6 +139,28 @@
     detailSeq: 0,
     detailAbort: null
   };
+
+  function resolveBookWithCover(book, isReal) {
+    if (!book) return book;
+    if (!isReal) return book;
+    var mapCover = realState.coversMap && realState.coversMap[String(book.id)];
+    var effective = book.customCover || mapCover || null;
+    if (!effective) return book;
+    return {
+      id: book.id,
+      categoryId: book.categoryId,
+      categoryLabel: book.categoryLabel,
+      title: book.title,
+      author: book.author,
+      isbn: book.isbn,
+      availability: book.availability,
+      stockState: book.stockState,
+      stockBadge: book.stockBadge,
+      summaryText: book.summaryText,
+      copies: book.copies,
+      customCover: effective
+    };
+  }
 
   function formatCurrentTimeHms() {
     var now = new Date();
@@ -164,7 +193,7 @@
   }
 
   function loadRealBookDetail(bookId) {
-    if (!IS_REAL_MODE) return;
+    if (!workspaceActive || !IS_REAL_MODE) return;
     if (!httpApi) {
       realState.detailLoading = false;
       realState.detailError = realState.initError || {
@@ -206,7 +235,7 @@
   }
 
   function loadRealBooksData(options) {
-    if (!IS_REAL_MODE) return;
+    if (!workspaceActive || !IS_REAL_MODE) return;
     if (!httpApi) {
       realState.booksLoading = false;
       realState.booksError = realState.initError || {
@@ -256,10 +285,20 @@
       function (err) { return { ok: false, error: err }; }
     );
 
-    return Promise.all([healthPromise, catPromise, booksPromise]).then(function (results) {
+    var coversPromise = typeof httpApi.listCovers === 'function'
+      ? httpApi.listCovers({ signal: signal }).then(
+          function (map) { return map; },
+          function () { return null; }
+        )
+      : Promise.resolve(null);
+
+    return Promise.all([healthPromise, catPromise, booksPromise, coversPromise]).then(function (results) {
       if (seq !== realState.booksSeq) return { ok: false, superseded: true };
       var catRes = results[1];
       var booksRes = results[2];
+      if (results[3] && typeof results[3] === 'object') {
+        realState.coversMap = results[3];
+      }
 
       if ((catRes.error && catRes.error.aborted) || (booksRes.error && booksRes.error.aborted)) {
         return { ok: false, aborted: true };
@@ -305,9 +344,19 @@
 
   var writeModal = {
     open: false,
-    type: 'addBook', // 'addBook' | 'addCopy'
+    type: 'addBook', // 'addBook' | 'addCopy' | 'editCover'
     step: 'form',    // 'form' | 'confirm' | 'submitting' | 'success' | 'ambiguous'
     requestSeq: 0,
+    editCover: {
+      book: null,
+      mode: 'auto',
+      presetId: 'systems',
+      imageDataUrl: '',
+      existingUrl: '',
+      imageMetaText: '',
+      processing: false,
+      topError: ''
+    },
     addBook: {
       title: '',
       author: '',
@@ -617,15 +666,21 @@
       }).join('');
     }
 
+    var displayBook = resolveBookWithCover(book, isReal);
     var bookHeaderActions = isReal
       ? '<div class="detail-actions" style="margin-top:10px;">' +
           '<button type="button" class="btn btn-primary btn-sm" data-open-add-copy-for="' + esc(book.id) + '">+ 增加馆藏</button>' +
           '<button type="button" class="btn btn-secondary btn-sm" data-real-edit-book="' + esc(book.id) + '">编辑书籍资料</button>' +
+          '<button type="button" class="btn btn-secondary btn-sm" data-open-edit-cover="' + esc(book.id) + '">修改封面 / 图片</button>' +
           '<button type="button" class="btn btn-secondary btn-sm" data-real-jump-book-history="' + esc(book.id) + '">查看书籍完整历史</button>' +
         '</div>'
-      : '';
+      : '<div class="detail-actions" style="margin-top:10px;">' +
+          '<button class="btn btn-secondary btn-sm" type="button" data-demo-edit-book="' + esc(book.id) + '">编辑演示书籍</button>' +
+          '<button class="btn btn-secondary btn-sm" type="button" data-open-edit-cover="' + esc(book.id) + '">修改封面 / 图片</button>' +
+        '</div>';
 
     dom.detailBody.innerHTML =
+      (global.LibraryBookCovers ? global.LibraryBookCovers.render(displayBook, 'lg') : '') +
       '<div class="detail-card">' +
         '<div class="detail-card-head">' +
           badgeHtml(book.stockBadge.tone, book.stockBadge.text) +
@@ -806,11 +861,11 @@
     } else if (!listRes || listRes.items.length === 0) {
       var isEmptyLib = listRes && listRes.scopeCategoryId === 0 && !listRes.keyword && listRes.scopeSummary.bookCount === 0;
       rowsHtml = isEmptyLib
-        ? '<div class="empty-box">' +
+        ? '<div class="empty-box"><img class="empty-illustration" src="assets/empty-shelf.svg" alt="等待好书的书架">' +
             '<p style="margin:0 0 8px;font-weight:600;">当前数据文件中暂无书籍记录</p>' +
-            '<p style="margin:0;font-size:12.5px;">可通过控制台程序添加书目后点击上方「刷新」按钮同步查看。</p>' +
+            '<p style="margin:0;font-size:12.5px;">可点击上方「新增书籍」开始整理本馆书目。</p>' +
           '</div>'
-        : '<div class="empty-box">' +
+        : '<div class="empty-box"><img class="empty-illustration" src="assets/empty-shelf.svg" alt="等待好书的书架">' +
             '<p style="margin:0 0 10px;font-weight:600;">未找到匹配的书籍记录</p>' +
             '<p style="margin:0 0 14px;font-size:12.5px;">当前范围「' + esc(listRes ? listRes.scopeName : '全部') + '」' +
               (listRes && listRes.keyword ? ('，关键词「' + esc(listRes.keyword) + '」') : '（该分类下暂无书籍）') +
@@ -823,6 +878,7 @@
           '<table class="data-table">' +
             '<thead>' +
               '<tr>' +
+                '<th class="cover-cell">封面</th>' +
                 '<th style="width:58px;">编号</th>' +
                 '<th>书名 ／ 作者 ／ ISBN</th>' +
                 '<th style="width:76px;">分类</th>' +
@@ -833,8 +889,10 @@
             '<tbody>' +
               listRes.items.map(function (b) {
                 var isSelected = state.detailOpen && state.detailEntity && state.detailEntity.type === 'book' && state.detailEntity.id === b.id;
+                var displayRowBook = resolveBookWithCover(b, IS_REAL_MODE);
                 return (
                   '<tr class="is-clickable ' + (isSelected ? 'is-selected' : '') + '">' +
+                    '<td class="cover-cell">' + (global.LibraryBookCovers ? global.LibraryBookCovers.render(displayRowBook, 'sm') : '') + '</td>' +
                     '<td class="mono nowrap">#' + esc(b.id) + '</td>' +
                     '<td class="wrap-anywhere">' +
                       '<button type="button" class="cell-title-btn wrap-anywhere" data-select-book="' + esc(b.id) + '">《' + esc(b.title) + '》</button>' +
@@ -1786,20 +1844,25 @@
   }
 
   function openPreviewModal(preview) {
-    if (!preview) return;
+    if (!workspaceActive || !preview) return;
+    demoPreview = !IS_REAL_MODE && preview.ok ? preview : null;
+    dom.modalSubmitBtn.disabled = !demoPreview;
+    dom.modalSubmitBtn.setAttribute('aria-disabled', String(!demoPreview));
+    dom.modalSubmitBtn.classList.toggle('is-pending', !demoPreview);
+    dom.modalSubmitBtn.title = demoPreview ? '仅修改浏览器演示沙盒' : '当前操作不可用';
     clearModalQr();
 
     if (!preview.ok) {
       dom.modalTitle.textContent = '无法预览该操作';
       dom.modalSlipList.innerHTML = '<dt>原因说明</dt><dd>' + esc(preview.reason) + '</dd>';
-      dom.modalNote.textContent = '当前为只读界面原型，请先调整符合规则的对象后再预览确认。';
+      dom.modalNote.textContent = '请先调整符合规则的对象，再重新预览并确认演示操作。';
       dom.modalSubmitBtn.textContent = '确认办理（不可用）';
     } else {
       dom.modalTitle.textContent = preview.title;
       dom.modalSlipList.innerHTML = preview.fields.map(function (f) {
         return '<dt>' + esc(f.label) + '</dt><dd>' + esc(f.value) + '</dd>';
       }).join('');
-      dom.modalNote.textContent = preview.note + '（当前按钮标明待接入，不会写入真实文件或产生虚假成功回执。）';
+      dom.modalNote.textContent = preview.note + '（不写入本机正式文件，不支持真实付款。）';
       dom.modalSubmitBtn.textContent = preview.submitLabel;
 
       if (preview.actionType === 'settle' && preview.showDemoQr && dom.modalQrSlot) {
@@ -1826,6 +1889,7 @@
   }
 
   function closePreviewModal() {
+    demoPreview = null;
     if (dom.modalBackdrop.hidden) return;
     dom.modalBackdrop.hidden = true;
     clearModalQr();
@@ -1952,6 +2016,215 @@
     }
   }
 
+  function findBookForCoverEdit(bookId) {
+    if (!IS_REAL_MODE) {
+      return api ? api.getBookDetail(bookId) : null;
+    }
+    if (realState.detailData && realState.detailData.id === bookId) {
+      return realState.detailData;
+    }
+    if (realState.booksData && realState.booksData.items) {
+      return realState.booksData.items.find(function (b) { return b.id === bookId; }) || null;
+    }
+    return null;
+  }
+
+  function openEditCoverModal(book) {
+    if (!book) return;
+    if (!IS_REAL_MODE && demoView && typeof demoView.closeModal === 'function') {
+      demoView.closeModal();
+    }
+    ensureWriteModalExclusive('app');
+    destroyWriteBookPicker();
+    writeModal.requestSeq += 1;
+    var displayBook = resolveBookWithCover(book, IS_REAL_MODE);
+    var cur = displayBook.customCover || null;
+    writeModal.open = true;
+    writeModal.type = 'editCover';
+    writeModal.step = 'form';
+    writeModal.editCover = {
+      book: displayBook,
+      mode: (cur && (cur.mode === 'preset' || cur.mode === 'image')) ? cur.mode : 'auto',
+      presetId: (cur && cur.mode === 'preset' && cur.presetId) ? cur.presetId : 'systems',
+      imageDataUrl: (cur && cur.mode === 'image' && cur.dataUrl) ? cur.dataUrl : '',
+      existingUrl: (cur && cur.mode === 'image' && cur.url) ? cur.url : '',
+      imageMetaText: '',
+      processing: false,
+      topError: ''
+    };
+    showWriteBackdrop();
+    renderWriteModal();
+    if (dom.writeModalCloseBtn) dom.writeModalCloseBtn.focus();
+  }
+
+  function buildCoverPreviewBook(m) {
+    var book = m.book || {};
+    var customCover = null;
+    if (m.mode === 'preset') {
+      customCover = { mode: 'preset', presetId: m.presetId };
+    } else if (m.mode === 'image') {
+      var src = m.imageDataUrl || m.existingUrl || '';
+      if (src) {
+        customCover = m.imageDataUrl ? { mode: 'image', dataUrl: src } : { mode: 'image', url: src };
+      }
+    }
+    return {
+      id: book.id,
+      categoryId: book.categoryId,
+      title: book.title,
+      author: book.author,
+      isbn: book.isbn,
+      customCover: customCover
+    };
+  }
+
+  function renderEditCoverModal() {
+    var m = writeModal.editCover;
+    var book = m.book || {};
+    var busy = writeModal.step === 'submitting' || Boolean(m.processing);
+    if (dom.writeModalCloseBtn) {
+      dom.writeModalCloseBtn.disabled = writeModal.step === 'submitting';
+    }
+    dom.writeModalKicker.textContent = IS_REAL_MODE
+      ? ('本机真实数据 · 书目 #' + (book.id || '') + ' 封面保存至 covers 目录')
+      : ('在线演示 · 书目 #' + (book.id || '') + ' 封面保存至浏览器沙盒');
+    dom.writeModalTitle.textContent = '修改《' + (book.title || '书籍') + '》封面图片';
+
+    var presets = (global.LibraryBookCovers && global.LibraryBookCovers.PRESETS) || [];
+    var previewHtml = global.LibraryBookCovers
+      ? global.LibraryBookCovers.render(buildCoverPreviewBook(m), 'lg')
+      : '';
+    var modeText = m.mode === 'image'
+      ? ('自定义上传图片' + (m.imageMetaText ? ' · ' + m.imageMetaText : ''))
+      : (m.mode === 'preset'
+          ? ('内置主题 · ' + ((global.LibraryBookCovers && global.LibraryBookCovers.getPreset(m.presetId) && global.LibraryBookCovers.getPreset(m.presetId).name) || m.presetId))
+          : '自动生成默认封面（按书名/ISBN 确定性配色）');
+
+    var presetsHtml = presets.map(function (p) {
+      var active = m.mode === 'preset' && m.presetId === p.id;
+      return (
+        '<button type="button" class="cover-preset-btn' + (active ? ' is-active' : '') + '" data-cover-preset="' + esc(p.id) + '"' + (busy ? ' disabled' : '') + '>' +
+          '<span class="cover-preset-swatch" style="background:' + esc(p.ink) + ';color:' + esc(p.paper) + ';">' + esc(p.label.slice(0, 1)) + '</span>' +
+          '<span class="cover-preset-name">' + esc(p.name) + '</span>' +
+        '</button>'
+      );
+    }).join('');
+
+    dom.writeModalBody.innerHTML =
+      (m.topError ? '<div class="callout callout-danger" style="margin-bottom:12px;">' + esc(m.topError) + '</div>' : '') +
+      '<div class="cover-editor-grid">' +
+        '<div class="cover-preview-stage">' +
+          previewHtml +
+          '<p class="cover-preview-caption">' + esc(modeText) + '</p>' +
+          '<button type="button" class="btn btn-ghost btn-sm" id="cover-reset-auto-btn"' + (busy ? ' disabled' : '') + '>恢复默认自动封面</button>' +
+        '</div>' +
+        '<div class="cover-editor-controls">' +
+          '<div class="cover-section-block">' +
+            '<p class="field-label" style="margin:0 0 6px;">1. 上传本地书籍图片</p>' +
+            '<div class="cover-upload-box">' +
+              '<label class="btn btn-secondary btn-sm cover-upload-label" for="cover-upload-input">' +
+                (m.processing ? '正在处理图片...' : '选择本地图片（PNG / JPG / WebP）') +
+              '</label>' +
+              '<input id="cover-upload-input" class="sr-only" type="file" accept="image/png,image/jpeg,image/webp"' + (busy ? ' disabled' : '') + '>' +
+              '<span class="field-hint">系统会自动等比缩放到清晰封面尺寸并做安全格式校验（支持 PNG / JPG / WebP，不支持 SVG）。</span>' +
+            '</div>' +
+          '</div>' +
+          '<div class="cover-section-block">' +
+            '<p class="field-label" style="margin:0 0 6px;">2. 或挑选内置馆藏主题</p>' +
+            '<div class="cover-preset-grid">' + presetsHtml + '</div>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+
+    dom.writeModalFooter.innerHTML =
+      '<button type="button" class="btn btn-secondary" id="write-cancel-btn"' + (writeModal.step === 'submitting' ? ' disabled' : '') + '>取消</button>' +
+      '<button type="button" class="btn btn-primary" id="cover-save-btn"' + (busy ? ' disabled' : '') + '>' +
+        (writeModal.step === 'submitting' ? '正在保存封面...' : '保存封面') +
+      '</button>';
+  }
+
+  function submitEditCover() {
+    var m = writeModal.editCover;
+    if (!writeModal.open || writeModal.type !== 'editCover' || !m || !m.book || m.processing) return;
+    var bookId = m.book.id;
+    m.topError = '';
+
+    if (!IS_REAL_MODE) {
+      if (!global.LibraryDemoSandbox) {
+        m.topError = '演示沙盒未初始化，无法保存演示封面。';
+        renderEditCoverModal();
+        return;
+      }
+      var customCover = { mode: 'auto' };
+      if (m.mode === 'preset') {
+        customCover = { mode: 'preset', presetId: m.presetId };
+      } else if (m.mode === 'image') {
+        if (!m.imageDataUrl) {
+          closeWriteModal(true);
+          return;
+        }
+        customCover = { mode: 'image', dataUrl: m.imageDataUrl };
+      }
+      try {
+        global.LibraryDemoSandbox.mutate('cover', { bookId: bookId, customCover: customCover });
+        closeWriteModal(true);
+        render();
+        announce('已更新演示书籍 #' + bookId + ' 封面');
+      } catch (err) {
+        m.topError = (err && err.message) || '保存演示封面失败。';
+        renderEditCoverModal();
+      }
+      return;
+    }
+
+    if (!httpApi || typeof httpApi.setBookCover !== 'function') {
+      m.topError = 'HTTP 封面保存接口不可用。';
+      renderEditCoverModal();
+      return;
+    }
+    if (m.mode === 'image' && !m.imageDataUrl) {
+      if (m.existingUrl) {
+        closeWriteModal(true);
+        return;
+      }
+      m.topError = '请先选择要上传的本地图片，或改选内置主题/默认封面。';
+      renderEditCoverModal();
+      return;
+    }
+
+    writeModal.step = 'submitting';
+    var reqSeq = ++writeModal.requestSeq;
+    renderEditCoverModal();
+
+    var payload = m.mode === 'preset'
+      ? { mode: 'preset', presetId: m.presetId }
+      : (m.mode === 'image' ? { mode: 'image', imageBase64: m.imageDataUrl } : { mode: 'auto' });
+
+    httpApi.setBookCover(bookId, payload).then(
+      function (res) {
+        if (reqSeq !== writeModal.requestSeq || !writeModal.open || writeModal.type !== 'editCover') return;
+        var savedCover = (res && res.cover) || { mode: 'auto' };
+        if (savedCover.mode === 'auto') {
+          delete realState.coversMap[String(bookId)];
+        } else {
+          realState.coversMap[String(bookId)] = savedCover;
+        }
+        if (realState.detailData && realState.detailData.id === bookId) {
+          realState.detailData.customCover = savedCover.mode === 'auto' ? null : savedCover;
+        }
+        closeWriteModal(true);
+        render();
+        announce('已保存书籍 #' + bookId + ' 封面设置');
+      },
+      function (err) {
+        if (reqSeq !== writeModal.requestSeq || !writeModal.open || writeModal.type !== 'editCover') return;
+        writeModal.step = 'form';
+        m.topError = (err && err.message) || '保存封面失败，请重试。';
+        renderEditCoverModal();
+      }
+    );
+  }
+
   function openAddBookModal(firstLibraryMode) {
     if (!IS_REAL_MODE || !httpApi) return;
     ensureWriteModalExclusive('app');
@@ -2049,6 +2322,11 @@
   function renderWriteModal() {
     if (!writeModal.open || !dom.writeModalBody || !dom.writeModalFooter) return;
     destroyWriteBookPicker();
+
+    if (writeModal.type === 'editCover') {
+      renderEditCoverModal();
+      return;
+    }
 
     var isBook = writeModal.type === 'addBook';
     var step = writeModal.step;
@@ -2902,6 +3180,7 @@
 
   // ==================== 整体渲染与事件委托 ====================
   function render() {
+    if (!workspaceActive) return;
     syncTopBar();
     destroyPickers();
     if (circulationModule) {
@@ -2980,11 +3259,14 @@
     else if (state.page === 'circulation') renderCirculationPage();
     else if (state.page === 'fees') renderFeesPage();
     else if (state.page === 'statistics') renderStatisticsPage();
+    else if (demoView && (state.page === 'history' || state.page === 'backup')) demoView.renderPage(state.page);
     else renderPendingIntegrationPage(state.page);
+    if (demoView && (state.page === 'books' || state.page === 'readers')) dom.contentPane.innerHTML = demoView.toolbar(state.page) + dom.contentPane.innerHTML;
     syncDetailPane();
   }
 
   function switchPage(pageId) {
+    if (!workspaceActive) return;
     var prevPage = state.page;
     state.page = pageId;
     if (IS_REAL_MODE) {
@@ -3116,6 +3398,7 @@
   });
 
   dom.toggleDetailBtn.addEventListener('click', function () {
+    if (!workspaceActive) return;
     state.detailOpen = !state.detailOpen;
     if (!IS_REAL_MODE && state.detailOpen && !state.detailEntity) {
       state.detailEntity = { type: 'book', id: 1 };
@@ -3124,6 +3407,7 @@
   });
 
   dom.closeDetailBtn.addEventListener('click', function () {
+    if (!workspaceActive) return;
     state.detailOpen = false;
     render();
   });
@@ -3190,6 +3474,8 @@
   }
 
   document.addEventListener('keydown', function (e) {
+    if (!workspaceActive) return;
+    if (!IS_REAL_MODE && demoView && demoView.handleKeyDown(e)) return;
     if (!dom.modalBackdrop.hidden && e.key === 'Tab') {
       var focusables = getModalFocusables();
       if (focusables.length === 0) {
@@ -3237,7 +3523,17 @@
   });
 
   document.addEventListener('click', function (e) {
+    if (!workspaceActive) return;
     var target = e.target;
+    if (!IS_REAL_MODE && demoView && demoView.handleClick(target)) return;
+    if (!IS_REAL_MODE && target.id === 'modal-submit-btn' && demoPreview) {
+      try {
+        global.LibraryDemoSandbox.commit(demoPreview);
+        closePreviewModal(); render();
+        announce(global.LibraryDemoSandbox.getStatus().persisted ? '已保存到浏览器演示存档' : global.LibraryDemoSandbox.getStatus().notice);
+      } catch (error) { dom.modalNote.textContent = error.message; dom.modalSubmitBtn.disabled = true; }
+      return;
+    }
 
     if (target.id === 'jump-real-readers-btn') {
       switchPage('readers');
@@ -3496,6 +3792,37 @@
     }
     if (target.id === 'write-cancel-btn' || target.id === 'write-close-done-btn') {
       closeWriteModal(false);
+      return;
+    }
+    var editCoverBtn = target.closest('[data-open-edit-cover]');
+    if (editCoverBtn) {
+      var coverBookId = parseInt(editCoverBtn.getAttribute('data-open-edit-cover'), 10);
+      var coverBook = findBookForCoverEdit(coverBookId);
+      if (coverBook) {
+        openEditCoverModal(coverBook);
+      }
+      return;
+    }
+    var presetBtn = target.closest('[data-cover-preset]');
+    if (presetBtn && writeModal.open && writeModal.type === 'editCover' && writeModal.step === 'form') {
+      var presetId = presetBtn.getAttribute('data-cover-preset');
+      writeModal.editCover.mode = 'preset';
+      writeModal.editCover.presetId = presetId;
+      writeModal.editCover.topError = '';
+      renderEditCoverModal();
+      return;
+    }
+    if (target.id === 'cover-reset-auto-btn' && writeModal.open && writeModal.type === 'editCover' && writeModal.step === 'form') {
+      writeModal.editCover.mode = 'auto';
+      writeModal.editCover.imageDataUrl = '';
+      writeModal.editCover.existingUrl = '';
+      writeModal.editCover.imageMetaText = '';
+      writeModal.editCover.topError = '';
+      renderEditCoverModal();
+      return;
+    }
+    if (target.id === 'cover-save-btn' && writeModal.open && writeModal.type === 'editCover') {
+      submitEditCover();
       return;
     }
     if (target.id === 'write-back-btn') {
@@ -3776,6 +4103,8 @@
   });
 
   document.addEventListener('submit', function (e) {
+    if (!workspaceActive) return;
+    if (!IS_REAL_MODE && demoView && demoView.handleSubmit(e.target)) { e.preventDefault(); return; }
     if (IS_REAL_MODE && managementModule && managementModule.isModalOpen()) {
       if (managementModule.handleSubmit(e.target)) {
         e.preventDefault();
@@ -3842,15 +4171,90 @@
   });
 
   document.addEventListener('change', function (e) {
+    if (!workspaceActive) return;
+    if (e.target && e.target.id === 'cover-upload-input' && writeModal.open && writeModal.type === 'editCover') {
+      var file = e.target.files && e.target.files[0];
+      if (!file) return;
+      var m = writeModal.editCover;
+      if (!global.LibraryBookCovers || typeof global.LibraryBookCovers.prepareImageFile !== 'function') {
+        m.topError = '当前封面处理组件未加载。';
+        renderEditCoverModal();
+        return;
+      }
+      var capSeq = writeModal.requestSeq;
+      m.processing = true;
+      m.topError = '';
+      renderEditCoverModal();
+      global.LibraryBookCovers.prepareImageFile(file).then(
+        function (res) {
+          if (capSeq !== writeModal.requestSeq || !writeModal.open || writeModal.type !== 'editCover') return;
+          m.processing = false;
+          m.mode = 'image';
+          m.imageDataUrl = res.dataUrl;
+          m.imageMetaText = (res.width && res.height ? (res.width + '×' + res.height + ' · ') : '') + Math.max(1, Math.round((res.bytes || 0) / 1024)) + ' KB';
+          renderEditCoverModal();
+        },
+        function (err) {
+          if (capSeq !== writeModal.requestSeq || !writeModal.open || writeModal.type !== 'editCover') return;
+          m.processing = false;
+          m.topError = (err && err.message) || '图片解析失败，请重新选择。';
+          renderEditCoverModal();
+        }
+      );
+      return;
+    }
+    if (!IS_REAL_MODE && demoView && demoView.handleChange(e.target)) return;
     if (e.target.id === 'borrow-copy-select') {
       state.borrowCopyId = parseInt(e.target.value, 10);
       updateBorrowDownstreamDom();
     }
   });
 
-  if (IS_REAL_MODE) {
-    loadRealBooksData({ clearDetail: true });
+  // 数据加载必须位于登录之后；门禁脚本缺失时保持关闭。
+  function startWorkspace() {
+    workspaceActive = true;
+    document.getElementById('reset-demo-btn').hidden = IS_REAL_MODE;
+    if (!IS_REAL_MODE && global.LibraryDemoSandbox) {
+      global.LibraryDemoSandbox.initialize();
+      demoView = global.LibraryDemoSandbox.createView({
+        dom: dom, esc: esc, render: render, announce: announce,
+        goToBackup: function () { switchPage('backup'); },
+        onReset: function () {
+          state.bookCategoryId = 0; state.bookKeyword = ''; state.readerKeyword = ''; state.readerFilter = 'all';
+          state.detailEntity = null; state.borrowReaderId = null; state.borrowCopyId = null;
+          closePreviewModal(); render();
+        }
+      });
+    }
+    if (IS_REAL_MODE) loadRealBooksData({ clearDetail: true });
+    else render();
+  }
+  function lockWorkspace() {
+    workspaceActive = false;
+    abortControllerSafe(realState.booksAbort); abortControllerSafe(realState.detailAbort);
+    realState.booksSeq += 1; realState.detailSeq += 1;
+    realState.booksData = null; realState.categoriesData = null; realState.detailData = null; realState.coversMap = {};
+    [readersModule, circulationModule, feesModule, statisticsModule, managementModule, historyModule, backupModule].forEach(function (module) {
+      if (!module) return;
+      if (typeof module.cancelPendingRequests === 'function') module.cancelPendingRequests();
+      if (typeof module.closeModal === 'function') module.closeModal(true);
+    });
+    destroyPickers(); destroyWriteBookPicker(); closePreviewModal();
+    if (demoView) demoView.closeModal();
+    dom.modalBackdrop.hidden = true; dom.writeModalBackdrop.hidden = true;
+    dom.writeModalBody.innerHTML = ''; dom.writeModalFooter.innerHTML = '';
+    dom.modalSlipList.innerHTML = ''; dom.modalNote.textContent = ''; clearModalQr();
+    dom.contentPane.innerHTML = ''; dom.detailBody.innerHTML = ''; dom.detailTitle.textContent = '';
+    dom.liveAnnouncer.textContent = ''; dom.demoDatePill.textContent = '';
+    dom.appShell.hidden = true; dom.appShell.inert = true; dom.appShell.setAttribute('aria-hidden', 'true');
+    // 完整重载丢弃模块缓存与异步上下文；已发送的后端事务不能被退出操作撤销。
+    global.location.reload();
+  }
+  if (global.LibraryLoginView) {
+    loginGate = global.LibraryLoginView.create({ mode: DATA_MODE, onLogin: startWorkspace, onLock: lockWorkspace });
+    if (loginGate.isAuthenticated()) startWorkspace();
   } else {
-    render();
+    document.getElementById('login-error').textContent = '登录组件加载失败，请重新打开程序。';
+    dom.appShell.hidden = true;
   }
 })(window);

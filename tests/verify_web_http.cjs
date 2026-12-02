@@ -303,6 +303,11 @@ async function main() {
       ['/', /text\/html/i],
       ['/index.html', /text\/html/i],
       ['/styles.css', /text\/css/i],
+      ['/login-view.js', /javascript/i],
+      ['/book-covers.js', /javascript/i],
+      ['/demo-sandbox.js', /javascript/i],
+      ['/assets/library-login-hero.svg', /image\/svg\+xml/i],
+      ['/assets/empty-shelf.svg', /image\/svg\+xml/i],
       ['/mock-data.js', /javascript/i],
       ['/data-access.js', /javascript/i],
       ['/http-data-access.js', /javascript/i],
@@ -343,6 +348,78 @@ async function main() {
       fs.readdirSync(tempRoot).filter((f) => f.includes('.tmp')).length,
       0
     );
+
+    // 3.5 Book cover customization API (/api/books/covers, /api/books/:id/cover)
+    const emptyCoversRes = await httpRequest(port, '/api/books/covers');
+    assert.strictEqual(emptyCoversRes.status, 200);
+    assert.deepStrictEqual(JSON.parse(emptyCoversRes.body).covers, {});
+
+    const healthGen = JSON.parse((await httpRequest(port, '/api/health')).body).generation;
+    const postCover = (bookId, fields, extraHeaders = {}) => new Promise((resolve, reject) => {
+      const bodyStr = new URLSearchParams(fields).toString();
+      const headers = Object.assign({
+        Host: `127.0.0.1:${port}`,
+        Origin: `http://127.0.0.1:${port}`,
+        'Sec-Fetch-Site': 'same-origin',
+        'X-Library-Write': '1',
+        'X-Library-Data-Generation': healthGen,
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'Content-Length': Buffer.byteLength(bodyStr),
+        Connection: 'close'
+      }, extraHeaders);
+      const req = http.request({ host: '127.0.0.1', port, path: `/api/books/${bookId}/cover`, method: 'POST', headers }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, rawBody: Buffer.concat(chunks), body: Buffer.concat(chunks).toString('utf8') }));
+      });
+      req.on('error', reject);
+      req.end(bodyStr);
+    });
+
+    // Security & validation checks
+    const badOriginCover = await postCover(10, { mode: 'preset', presetId: 'emerald' }, { Origin: 'http://evil.example' });
+    assert.strictEqual(badOriginCover.status, 403);
+    const staleGenCover = await postCover(10, { mode: 'preset', presetId: 'emerald' }, { 'X-Library-Data-Generation': 'wrong-gen' });
+    assert.strictEqual(staleGenCover.status, 409);
+    assert.strictEqual((await postCover(99999, { mode: 'preset', presetId: 'emerald' })).status, 404);
+    assert.strictEqual((await postCover(10, { mode: 'preset', presetId: '../bad' })).status, 400);
+    assert.strictEqual((await postCover(10, { mode: 'image', imageBase64: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' })).status, 400);
+    assert.strictEqual((await postCover(10, { mode: 'image', imageBase64: Buffer.from('NOT_A_REAL_PNG_FILE_CONTENT').toString('base64') })).status, 400);
+
+    // Preset save + list
+    const presetSaveRes = await postCover(10, { mode: 'preset', presetId: 'emerald' });
+    assert.strictEqual(presetSaveRes.status, 200);
+    assert.strictEqual(JSON.parse(presetSaveRes.body).cover.presetId, 'emerald');
+    const listedPresetCovers = JSON.parse((await httpRequest(port, '/api/books/covers')).body).covers;
+    assert.deepStrictEqual(listedPresetCovers['10'], { mode: 'preset', presetId: 'emerald' });
+    assert.strictEqual(sha256File(dataFile), fixtureABefore, 'Setting preset cover must not touch library.txt');
+
+    // PNG upload + binary serve + nosniff + auto reset
+    const tinyPngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const imgSaveRes = await postCover(10, { mode: 'image', imageBase64: 'data:image/png;base64,' + tinyPngB64 });
+    assert.strictEqual(imgSaveRes.status, 200);
+    const savedCoverObj = JSON.parse(imgSaveRes.body).cover;
+    assert.strictEqual(savedCoverObj.mode, 'image');
+    assert(savedCoverObj.url.startsWith('/api/books/10/cover?v='));
+
+    const rawCoverGet = await new Promise((resolve, reject) => {
+      http.get({ host: '127.0.0.1', port, path: savedCoverObj.url, headers: { Connection: 'close' } }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, buf: Buffer.concat(chunks) }));
+      }).on('error', reject);
+    });
+    assert.strictEqual(rawCoverGet.status, 200);
+    assert.strictEqual(rawCoverGet.headers['content-type'], 'image/png');
+    assert.strictEqual(rawCoverGet.headers['x-content-type-options'], 'nosniff');
+    assert.strictEqual(rawCoverGet.buf.equals(Buffer.from(tinyPngB64, 'base64')), true);
+    assert.strictEqual(sha256File(dataFile), fixtureABefore, 'Uploading PNG cover must not touch library.txt');
+
+    const resetAutoRes = await postCover(10, { mode: 'auto' });
+    assert.strictEqual(resetAutoRes.status, 200);
+    assert.deepStrictEqual(JSON.parse((await httpRequest(port, '/api/books/covers')).body).covers, {});
+    assert.strictEqual((await httpRequest(port, '/api/books/10/cover')).status, 404);
+    assert.strictEqual(sha256File(dataFile), fixtureABefore);
 
     // 4. Fresh-load lifecycle on same running server: empty -> corrupt -> restored -> missing
     fs.writeFileSync(dataFile, buildEmptyFixture(), 'utf8');

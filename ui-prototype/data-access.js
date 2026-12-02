@@ -106,10 +106,11 @@
       title: book.title,
       author: book.author,
       isbn: book.isbn,
+      customCover: book.customCover ? clone(book.customCover) : null,
       availability: clone(book.availability),
       stockState: book.stockState,
       stockBadge: stockBadgeInfo(book),
-      summaryText: '馆藏 ' + book.availability.total + ' 册，已借出 ' + book.availability.borrowed + ' 册，可借 ' + book.availability.available + ' 册',
+      summaryText: '馆藏 ' + book.availability.total + ' 册，已借出 ' + book.availability.borrowed + ' 册' + (book.availability.withdrawn ? '，已下架 ' + book.availability.withdrawn + ' 册' : '') + '，可借 ' + book.availability.available + ' 册',
       copyIds: copies.map(function (c) { return c.id; })
     };
   }
@@ -286,7 +287,8 @@
           location: trimSpaces(c.location),
           locationText: trimSpaces(c.location) ? trimSpaces(c.location) : '存放位置未登记',
           onLoan: Boolean(c.onLoan),
-          statusText: c.onLoan ? '已借出' : '可借',
+          withdrawn: Boolean(c.withdrawn),
+          statusText: c.withdrawn ? '已下架' : (c.onLoan ? '已借出' : '可借'),
           activeLoanId: c.activeLoanId || null,
           borrowerId: borrower ? borrower.id : null,
           borrowerName: borrower ? borrower.name : '',
@@ -537,6 +539,7 @@
     if (copy.onLoan) {
       return { ok: false, reason: '馆藏 #' + copy.id + ' 当前已借出（借阅 #' + copy.activeLoanId + '），请选择其他可借副本。' };
     }
+    if (copy.withdrawn) return { ok: false, reason: '这册馆藏已下架，暂不可借。' };
     return {
       ok: true,
       actionType: 'borrow',

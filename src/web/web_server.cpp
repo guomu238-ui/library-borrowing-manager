@@ -1,3 +1,4 @@
+#define CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH (2 * 1024 * 1024)
 #ifdef _MSC_VER
 #pragma warning(push, 0)
 #endif
@@ -31,6 +32,7 @@
 #include "web/backup_service.h"
 #include "web/book_query_service.h"
 #include "web/circulation_service.h"
+#include "web/cover_service.h"
 #include "web/fine_service.h"
 #include "web/library_repository.h"
 #include "web/management_service.h"
@@ -51,6 +53,11 @@ struct StaticWhitelistEntry {
 };
 
 constexpr StaticWhitelistEntry kStaticWhitelist[] = {
+    {R"(/login-view\.js)", "/login-view.js", "login-view.js", "application/javascript; charset=utf-8"},
+    {R"(/book-covers\.js)", "/book-covers.js", "book-covers.js", "application/javascript; charset=utf-8"},
+    {R"(/demo-sandbox\.js)", "/demo-sandbox.js", "demo-sandbox.js", "application/javascript; charset=utf-8"},
+    {R"(/assets/library-login-hero\.svg)", "/assets/library-login-hero.svg", "assets/library-login-hero.svg", "image/svg+xml; charset=utf-8"},
+    {R"(/assets/empty-shelf\.svg)", "/assets/empty-shelf.svg", "assets/empty-shelf.svg", "image/svg+xml; charset=utf-8"},
     {"/", "/", "index.html", "text/html; charset=utf-8"},
     {R"(/index\.html)", "/index.html", "index.html", "text/html; charset=utf-8"},
     {R"(/styles\.css)", "/styles.css", "styles.css", "text/css; charset=utf-8"},
@@ -235,8 +242,15 @@ bool isExpectedHostHeader(const std::string& hostHeader,
 bool validateWriteRequestBoundary(const httplib::Request& req,
                                   const WebServerConfig& config,
                                   httplib::Response& res,
-                                  std::string& expectedGenerationOut) {
+                                  std::string& expectedGenerationOut,
+                                  std::size_t maxBodyBytes = 65536) {
     expectedGenerationOut.clear();
+    if (req.body.size() > maxBodyBytes) {
+        setJsonErrorResponse(
+            res, 413, "PayloadTooLarge",
+            "请求体过大，超出当前写接口允许的长度限制。");
+        return false;
+    }
     if (req.get_header_value_count("Host") != 1 ||
         !isExpectedHostHeader(req.get_header_value("Host"), config)) {
         setJsonErrorResponse(res, 403, "ForbiddenOrigin",
@@ -399,6 +413,7 @@ int runWebServer(const WebServerConfig& config, std::string& error,
 
     LibraryRepository repository(config.dataPath);
     BookQueryService bookService(repository);
+    CoverService coverService(repository);
     ReaderService readerService(repository);
     CirculationService circulationService(repository);
     FineService fineService(repository);
@@ -406,6 +421,7 @@ int runWebServer(const WebServerConfig& config, std::string& error,
     ManagementService managementService(repository);
     BackupService backupService(repository);
     httplib::Server server;
+    server.set_payload_max_length(2 * 1024 * 1024);
 
 #ifdef _WIN32
     // Windows 下显式禁用 SO_REUSEADDR 并启用 SO_EXCLUSIVEADDRUSE，
@@ -494,6 +510,44 @@ int runWebServer(const WebServerConfig& config, std::string& error,
             bookService.getBooks(scopeCategoryId, keyword);
         setJsonResponse(res, result.statusCode, result.body);
     });
+
+    server.Get("/api/books/covers",
+               [&coverService](const httplib::Request& req,
+                               httplib::Response& res) {
+                   if (!req.params.empty()) {
+                       setJsonErrorResponse(
+                           res, 400, "InvalidArguments",
+                           "封面映射查询接口不接受多余查询参数。");
+                       return;
+                   }
+                   const HttpQueryResult result = coverService.listCovers();
+                   setJsonResponse(res, result.statusCode, result.body);
+               });
+
+    server.Get(R"(/api/books/([^/]+)/cover)",
+               [&coverService](const httplib::Request& req,
+                               httplib::Response& res) {
+                   const std::string rawId = req.matches[1].str();
+                   int bookId = 0;
+                   if (!parseStrictPositiveInt(rawId, bookId)) {
+                       setJsonErrorResponse(
+                           res, 400, "InvalidArguments",
+                           "书籍编号必须是严格正整数，收到：" + rawId);
+                       return;
+                   }
+                   std::string bytes;
+                   std::string contentType;
+                   HttpQueryResult err;
+                   if (!coverService.getBookCoverImage(bookId, bytes,
+                                                       contentType, err)) {
+                       setJsonResponse(res, err.statusCode, err.body);
+                       return;
+                   }
+                   res.status = 200;
+                   res.set_header("Cache-Control", "no-store");
+                   res.set_header("X-Content-Type-Options", "nosniff");
+                   res.set_content(bytes, contentType);
+               });
 
     server.Get(R"(/api/books/([^/]+))",
                [&bookService](const httplib::Request& req,
@@ -1476,6 +1530,52 @@ int runWebServer(const WebServerConfig& config, std::string& error,
                 return;
             }
             const HttpQueryResult result = managementService.updateBook(input);
+            setJsonResponse(res, result.statusCode, result.body);
+        });
+
+    server.Post(
+        R"(/api/books/([^/]+)/cover)",
+        [&coverService, &config](const httplib::Request& req,
+                                 httplib::Response& res) {
+            std::string expectedGen;
+            if (!validateWriteRequestBoundary(req, config, res, expectedGen,
+                                              1800000)) {
+                return;
+            }
+            int bookId = 0;
+            if (!parseStrictPositiveInt(req.matches[1].str(), bookId)) {
+                setJsonErrorResponse(
+                    res, 400, "InvalidArguments",
+                    "书籍编号必须是严格正整数，收到：" + req.matches[1].str());
+                return;
+            }
+            static const std::unordered_set<std::string> kAllowedKeys{
+                "mode", "presetId", "imageBase64"};
+            httplib::Params form;
+            std::string formErr;
+            if (!parseStrictFormBody(req.body, kAllowedKeys, form, formErr)) {
+                setJsonErrorResponse(res, 400, "InvalidArguments", formErr);
+                return;
+            }
+            auto itMode = form.find("mode");
+            if (itMode == form.end()) {
+                setJsonErrorResponse(res, 400, "InvalidArguments",
+                                     "缺少封面模式字段 mode。");
+                return;
+            }
+            SetBookCoverInput input;
+            input.expectedGeneration = expectedGen;
+            input.bookId = bookId;
+            input.mode = itMode->second;
+            auto itPreset = form.find("presetId");
+            if (itPreset != form.end()) {
+                input.presetId = itPreset->second;
+            }
+            auto itImg = form.find("imageBase64");
+            if (itImg != form.end()) {
+                input.imageBase64 = itImg->second;
+            }
+            const HttpQueryResult result = coverService.setBookCover(input);
             setJsonResponse(res, result.statusCode, result.body);
         });
 

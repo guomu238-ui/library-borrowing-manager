@@ -46,6 +46,7 @@ add_executable(library_web
     src/web/library_repository.cpp
     src/web/backup_service.cpp
     src/web/book_query_service.cpp
+    src/web/cover_service.cpp
     src/web/reader_service.cpp
     src/web/circulation_service.cpp
     src/web/fine_service.cpp
@@ -154,6 +155,7 @@ add_executable(management_backup_verify
     src/web/library_repository.cpp
     src/web/backup_service.cpp
     src/web/book_query_service.cpp
+    src/web/cover_service.cpp
     src/web/reader_service.cpp
     src/web/circulation_service.cpp
     src/web/fine_service.cpp

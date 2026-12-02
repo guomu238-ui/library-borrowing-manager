@@ -3,11 +3,55 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>图书借阅管理 · 管理员工作台（界面原型）</title>
+  <title>图书借阅管理 · 欢迎回来</title>
   <link rel="stylesheet" href="styles.css">
+  <link rel="icon" type="image/svg+xml" href="assets/empty-shelf.svg">
 </head>
 <body>
-  <div class="app-shell" id="app-shell">
+  <section class="login-screen" id="login-screen" aria-label="管理员体验登录">
+    <div class="login-background" aria-hidden="true">
+      <span><svg viewBox="0 0 40 44"><path d="M8 4h25v35H8zM8 30h25M13 4v26M18 12h10m-10 6h10"/></svg></span>
+      <span><svg viewBox="0 0 56 44"><path d="M28 11Q15 3 3 8v28q13-5 25 2 13-7 25-2V8q-12-5-25 3v27M10 15l11 3m14 0 11-3"/></svg></span>
+      <span><svg viewBox="0 0 40 44"><path d="M5 5h30v35H5zM5 17h30M11 5v12m8-12v12m8-12v12M12 24v10m8-10v10m7-10 3 10"/></svg></span>
+      <span><svg viewBox="0 0 40 44"><path d="M9 3h22v38L20 31 9 41zM15 11h10m-10 6h10"/></svg></span>
+      <span><svg viewBox="0 0 40 44"><path d="M8 4h19l7 7v29H8zM27 4v8h7M14 19h14m-14 7h14m-14 7h8"/></svg></span>
+      <span><svg viewBox="0 0 40 44"><path d="M8 4h25v35H8zM8 30h25M13 4v26M18 12h10m-10 6h10"/></svg></span>
+    </div>
+    <div class="login-layout">
+      <div class="login-story">
+        <p class="login-eyebrow">LIBRARY · A PLACE FOR EVERY STORY</p>
+        <h1>每一本书，<br>都有下一位读者。</h1>
+        <p class="login-lead">把馆藏整理有序，让借阅从容发生。</p>
+        <img src="assets/library-login-hero.svg" alt="书架旁展开的书与阅读台" width="540" height="370">
+        <p class="login-caption">图书与馆藏 / 读者服务 / 借阅与归还</p>
+      </div>
+      <div class="login-card" id="login-card">
+        <div class="login-mark" aria-hidden="true">阅</div>
+        <p class="login-eyebrow">WELCOME BACK</p>
+        <h2>登录馆藏工作台</h2>
+        <p class="login-card-intro">今天，也从一本好书开始。</p>
+        <form id="login-form">
+          <label for="login-account">管理员账号</label>
+          <input id="login-account" class="text-input" name="username" autocomplete="username" placeholder="请输入体验账号" required>
+          <label for="login-password">登录密码</label>
+          <div class="login-password-wrap">
+            <input id="login-password" class="text-input" name="password" type="password" autocomplete="current-password" placeholder="请输入体验密码" required>
+            <button type="button" id="login-toggle-password" aria-label="切换密码显示" aria-pressed="false">显示</button>
+          </div>
+          <p id="login-error" class="login-error" role="status" aria-live="polite"></p>
+          <button type="submit" id="login-submit" class="btn btn-primary login-submit">进入工作台 <span aria-hidden="true">→</span></button>
+        </form>
+        <div class="login-credentials">
+          <p>无需注册，选择一个体验身份</p>
+          <button type="button" data-login-fill="admin"><strong>馆长全览</strong><span>admin / Lib@2026</span><small>一键填入体验账号 ↗</small></button>
+          <button type="button" data-login-fill="librarian"><strong>值班馆员</strong><span>librarian / Book#101</span><small>一键填入体验账号 ↗</small></button>
+        </div>
+        <p class="login-environment" id="login-environment"></p>
+        <p class="login-disclaimer">体验型前端门禁 · 两种身份均可浏览完整工作台</p>
+      </div>
+    </div>
+  </section>
+  <div class="app-shell" id="app-shell" hidden aria-hidden="true" inert>
     <aside class="sidebar" aria-label="主导航">
       <div class="brand-block">
         <div class="brand-emblem" aria-hidden="true">
@@ -19,7 +63,7 @@
         </div>
         <div class="brand-text">
           <h1 class="brand-title">馆藏与借阅工作台</h1>
-          <p class="brand-subtitle">管理员桌面原型</p>
+          <p class="brand-subtitle">一册一记录 · 借阅有秩序</p>
         </div>
       </div>
 
@@ -75,6 +119,11 @@
       </nav>
 
       <div class="sidebar-footer">
+        <div class="operator-card">
+          <p class="operator-badge" id="operator-badge"></p>
+          <div class="session-actions"><button type="button" id="lock-workbench-btn">锁定工作台</button><button type="button" id="logout-btn">退出登录</button></div>
+          <button type="button" class="demo-reset-sidebar" id="reset-demo-btn" hidden>重置演示数据</button>
+        </div>
         <div class="rule-card">
           <p class="rule-card-title">统一借阅基线</p>
           <ul class="rule-list">
@@ -165,8 +214,16 @@
     </div>
   </div>
 
+  <div class="modal-backdrop" id="demo-modal-backdrop" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="demo-modal-title">
+      <div class="modal-header"><h3 id="demo-modal-title">演示操作</h3><button type="button" class="btn-icon" id="demo-modal-close-btn" aria-label="关闭演示操作">×</button></div>
+      <div class="modal-body" id="demo-modal-body"></div>
+    </div>
+  </div>
   <div class="sr-only" aria-live="polite" id="live-announcer"></div>
 
+  <script src="login-view.js"></script>
+  <script src="book-covers.js"></script>
   <script src="mock-data.js"></script>
   <script src="data-access.js"></script>
   <script src="http-data-access.js"></script>
@@ -178,6 +235,7 @@
   <script src="management-view.js"></script>
   <script src="history-view.js"></script>
   <script src="backup-view.js"></script>
+  <script src="demo-sandbox.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

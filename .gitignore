@@ -5,6 +5,11 @@
 
 # 早期环境与沙箱验证目录，仅在本地保留
 /verify_build/
+/build_ds/
+/build_ds_cfg.cmd
+/build_ds_make.cmd
+/backups/
+*.libbak
 
 # 运行时数据（真实读者与借阅数据不进入 Git）
 /data/
@@ -13,9 +18,11 @@ data/
 
 # Visual Studio / IDE 本地文件
 .vs/
+.workbuddy/
 *.user
 *.suo
 *.sln.DotSettings
+covers/
 
 # 系统/临时文件
 Thumbs.db

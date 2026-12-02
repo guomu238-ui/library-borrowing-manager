@@ -56,6 +56,7 @@
       title: book.title || '',
       author: book.author || '',
       isbn: book.isbn || '',
+      customCover: book.customCover || null,
       availability: {
         total: avail.total || 0,
         borrowed: avail.borrowed || 0,
@@ -507,6 +508,32 @@
         return enrichCopy(c, serverLocalDate || '');
       });
       return book;
+    });
+  }
+
+  function listCovers(options) {
+    return fetchJson('/api/books/covers', options).then(function (data) {
+      return (data && data.covers && typeof data.covers === 'object') ? data.covers : {};
+    });
+  }
+
+  function setBookCover(bookId, payload, options) {
+    var safeId = encodeURIComponent(String(bookId));
+    var p = payload || {};
+    var fields = {
+      mode: p.mode != null ? String(p.mode) : 'auto'
+    };
+    if (p.presetId != null && p.presetId !== '') {
+      fields.presetId = String(p.presetId);
+    }
+    if (p.imageBase64 != null && p.imageBase64 !== '') {
+      fields.imageBase64 = String(p.imageBase64);
+    }
+    return postFormJson('/api/books/' + safeId + '/cover', fields, options).then(function (data) {
+      return {
+        bookId: data && data.bookId != null ? data.bookId : Number(bookId),
+        cover: (data && data.cover) || { mode: 'auto' }
+      };
     });
   }
 
@@ -1539,6 +1566,8 @@
     getHealth: getHealth,
     listCategories: listCategories,
     listBooks: listBooks,
+    listCovers: listCovers,
+    setBookCover: setBookCover,
     getBookDetail: getBookDetail,
     searchBooksForPicker: searchBooksForPicker,
     createBook: createBook,

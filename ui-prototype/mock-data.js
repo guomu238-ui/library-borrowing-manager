@@ -1,7 +1,7 @@
 (function (global) {
   'use strict';
 
-  // 演示数据基准日期（界面静态预览使用，不在前端复制真实计费或续借规则引擎）
+  // 演示库采用固定演练日期。demo-sandbox.js 只在 demo 模式计算沙盒状态；真实业务仍由 C++ 校验。
   var DEMO_AS_OF = '2026-11-26';
 
   var CATEGORIES = [
@@ -83,6 +83,7 @@
       title: '古籍修复与纸张保存手记',
       author: '顾文蔚',
       isbn: '978-7-501-07731-1',
+      customCover: { mode: 'preset', presetId: 'emerald' },
       availability: { total: 1, borrowed: 0, available: 1 },
       stockState: 'Available'
     },
@@ -110,6 +111,7 @@
       title: '具体数学：计算机科学基础',
       author: 'Ronald L. Graham / Donald E. Knuth',
       isbn: '978-7-115-30811-5',
+      customCover: { mode: 'preset', presetId: 'indigo' },
       availability: { total: 1, borrowed: 0, available: 1 },
       stockState: 'Available'
     },
@@ -119,12 +121,12 @@
       title: '红楼梦脂评汇校本（上）',
       author: '曹雪芹',
       isbn: '978-7-020-00220-7',
-      availability: { total: 1, borrowed: 0, available: 1 },
+      availability: { total: 2, borrowed: 0, available: 1, withdrawn: 1 },
       stockState: 'Available'
     }
   ];
 
-  // 共 19 册馆藏，8 册借出、11 册可借
+  // 共 20 册馆藏，8 册借出、11 册可借、1 册已下架
   var COPIES = [
     { id: 101, bookId: 1, receivedOn: '2025-03-12', location: '三楼东区-A04架', onLoan: true, activeLoanId: 1001 },
     { id: 102, bookId: 1, receivedOn: '2025-03-12', location: '三楼东区-A04架', onLoan: false, activeLoanId: null },
@@ -133,7 +135,7 @@
     { id: 104, bookId: 2, receivedOn: '2025-04-08', location: '四楼南区-H02架', onLoan: true, activeLoanId: 1002 },
     { id: 105, bookId: 2, receivedOn: '2025-04-08', location: '四楼南区-H02架', onLoan: true, activeLoanId: 1004 },
 
-    { id: 106, bookId: 3, receivedOn: '2026-01-18', location: '二楼南厅-文学长廊-靠窗双面长书架第三排B面（长位置测试）', onLoan: false, activeLoanId: null },
+    { id: 106, bookId: 3, receivedOn: '2026-01-18', location: '二楼南厅-文学长廊-靠窗双面长书架第三排B面', onLoan: false, activeLoanId: null },
     { id: 107, bookId: 3, receivedOn: '2026-01-18', location: '二楼南厅-L03架', onLoan: true, activeLoanId: 1005 },
 
     { id: 108, bookId: 5, receivedOn: '2024-11-05', location: '四楼北区-C02架', onLoan: false, activeLoanId: null },
@@ -152,7 +154,8 @@
 
     { id: 117, bookId: 10, receivedOn: '2025-05-10', location: '四楼东区-D03架', onLoan: false, activeLoanId: null },
     { id: 118, bookId: 11, receivedOn: '2025-07-19', location: '三楼东区-A02架', onLoan: false, activeLoanId: null },
-    { id: 119, bookId: 12, receivedOn: '2025-04-02', location: '二楼南区-L01架', onLoan: false, activeLoanId: null }
+    { id: 119, bookId: 12, receivedOn: '2025-04-02', location: '二楼南区-L01架', onLoan: false, activeLoanId: null },
+    { id: 120, bookId: 12, receivedOn: '2024-06-15', location: '特藏修复室-旧函套', withdrawn: true, onLoan: false, activeLoanId: null }
   ];
 
   // 虚构读者：包含同名不同号、缺手机号旧读者、已还仍欠费、已缴仍逾期、借满3册仍可续借等

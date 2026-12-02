@@ -61,6 +61,10 @@ function createFakeElement(id) {
 function runAppHarness({
   protocol,
   search,
+  hostname = "",
+  authenticated = true,
+  sharedStorage = null,
+  includeLoginModule = true,
   includeDemoData = true,
   includeHttpAdapter = true,
   includeReadersModule = true,
@@ -100,6 +104,7 @@ function runAppHarness({
   };
   getEl('modal-backdrop').hidden = true;
   getEl('write-modal-backdrop').hidden = true;
+  getEl('demo-modal-backdrop').hidden = true;
 
   const docListeners = {};
   const documentStub = {
@@ -125,6 +130,7 @@ function runAppHarness({
     location: {
       protocol,
       search,
+      hostname,
       reloadCalled: false,
       reload() { this.reloadCalled = true; }
     },
@@ -132,6 +138,15 @@ function runAppHarness({
     clearTimeout
   });
   sandbox.window = sandbox;
+  const memoryStorage = () => { const map = new Map(); return { getItem: k => map.get(k) || null, setItem: (k,v) => map.set(k,String(v)), removeItem: k => map.delete(k) }; };
+  sandbox.sessionStorage = memoryStorage();
+  sandbox.localStorage = sharedStorage || memoryStorage();
+  if (includeLoginModule) loadScriptIntoSandbox(sandbox, 'login-view.js');
+  loadScriptIntoSandbox(sandbox, 'book-covers.js');
+  if (authenticated && includeLoginModule) {
+    const mode = sandbox.LibraryLoginView.resolveMode(sandbox.location);
+    sandbox.sessionStorage.setItem('library_experience_session_v1_' + mode, JSON.stringify({ account: 'admin', mode }));
+  }
   if (writeTimeoutMs !== undefined) {
     sandbox.__LIBRARY_WRITE_TIMEOUT_MS__ = writeTimeoutMs;
   }
@@ -169,6 +184,8 @@ function runAppHarness({
   if (includeBackupModule) {
     loadScriptIntoSandbox(sandbox, 'backup-view.js');
   }
+
+  if (includeDemoData) loadScriptIntoSandbox(sandbox, 'demo-sandbox.js');
 
   // 不应抛出未捕获异常（即便依赖缺失也应由页面显式渲染初始化失败）
   loadScriptIntoSandbox(sandbox, 'app.js');
@@ -3487,7 +3504,187 @@ async function testMinorFixR2PickerAndEligibilityGuards() {
   picker.destroy();
 }
 
+async function testPhase13LoginCoversAndSandbox() {
+  const login = h => {
+    h.getElement('login-account').value = 'admin';
+    h.getElement('login-password').value = 'Lib@2026';
+    h.submitForm('login-form');
+  };
+  let requests = 0;
+  const locked = runAppHarness({ protocol: 'http:', search: '', hostname: '127.0.0.1', authenticated: false,
+    fetchImpl: async () => { requests++; throw Error('offline'); } });
+  await flushMicrotasks();
+  assert.strictEqual(requests, 0, 'No business requests before login');
+  assert.strictEqual(locked.getElement('app-shell').hidden, true);
+  locked.clickNav('readers'); locked.clickTarget('open-add-book-btn');
+  assert.strictEqual(requests, 0);
+  locked.getElement('login-account').value = '__proto__';
+  locked.getElement('login-password').value = 'wrong'; locked.submitForm('login-form');
+  assert(locked.getElement('login-error').textContent.includes('不匹配'));
+  assert.strictEqual(locked.getElement('app-shell').hidden, true);
+  login(locked); await flushMicrotasks();
+  assert(requests > 0);
+  assert(locked.getElement('proto-banner').textContent.includes('服务未连接'));
+  assert(!locked.getElement('content-pane').innerHTML.includes('深入理解计算机系统'));
+  locked.clickTarget('lock-workbench-btn');
+  assert.strictEqual(locked.getElement('app-shell').hidden, true);
+  assert.strictEqual(locked.getElement('content-pane').innerHTML, '');
+  assert.strictEqual(locked.getElement('detail-body').innerHTML, '');
+  assert.strictEqual(locked.sandbox.sessionStorage.getItem('library_experience_session_v1_real'), null);
+  assert(locked.sandbox.location.reloadCalled);
+
+  for (const hostname of ['', '127.0.0.1', 'localhost', '[::1]', '::1']) {
+    const h = runAppHarness({ protocol: 'https:', search: '', hostname, includeHttpAdapter: false });
+    assert(h.getElement('proto-banner').textContent.includes('本机真实数据'));
+  }
+  for (const hostname of ['user.github.io', 'demo.example.org', 'localhost.example.org']) {
+    const h = runAppHarness({ protocol: 'https:', search: '', hostname,
+      fetchImpl: () => { throw Error('Public demo must not fetch backend'); } });
+    assert(h.getElement('content-pane').innerHTML.includes('深入理解计算机系统'));
+    h.clickNav('history');
+    assert(h.getElement('content-pane').innerHTML.includes('完整借阅与缴费流水'));
+    assert(h.getElement('content-pane').innerHTML.includes('#1001'));
+    h.clickNav('backup');
+    assert(h.getElement('content-pane').innerHTML.includes('导出演示 JSON 快照'));
+  }
+  const forced = runAppHarness({ protocol: 'https:', hostname: 'user.github.io', search: '?mode=real', includeHttpAdapter: false });
+  assert(forced.getElement('content-pane').innerHTML.includes('HttpAdapterMissing'));
+  const missing = runAppHarness({ protocol: 'file:', search: '', includeLoginModule: false });
+  assert(missing.getElement('app-shell').hidden);
+  assert(missing.getElement('login-error').textContent.includes('加载失败'));
+  const librarian = runAppHarness({ protocol: 'file:', search: '', authenticated: false });
+  librarian.getElement('login-account').value = 'librarian'; librarian.getElement('login-password').value = 'Book#101';
+  librarian.submitForm('login-form');
+  assert(librarian.getElement('operator-badge').textContent.includes('值班馆员'));
+  assert.strictEqual(librarian.sandbox.sessionStorage.getItem('library_experience_session_v1_real'), null);
+
+  const h = runAppHarness({ protocol: 'https:', hostname: 'user.github.io', search: '' });
+  const cover = h.sandbox.LibraryBookCovers;
+  const evilBook = { title: '<img src=x onerror="boom"> & \'', author: '</text><script>alert(1)</script>', isbn: '" onload="x', categoryId: 3 };
+  const svg = cover.render(evilBook, 'lg');
+  assert(!svg.includes('<script>') && !svg.includes('<img'));
+  assert(svg.includes('&lt;') && svg.includes('&amp;') && svg.includes('&quot;'));
+  assert.strictEqual(svg, cover.render(evilBook, 'lg'));
+  assert.notStrictEqual(cover.render({ title: '新书甲', isbn: 'a' }), cover.render({ title: '新书乙', isbn: 'b' }));
+  const themed = ['深入理解计算机系统', '算法导论', '红楼梦', '时间简史', '人类简史'].map(title => cover.render({ title }, 'lg'));
+  assert.strictEqual(new Set(themed).size, 5);
+  assert(h.getElement('content-pane').innerHTML.includes('book-cover-sm'));
+  assert(h.getElement('detail-body').innerHTML.includes('book-cover-lg'));
+
+  const box = h.sandbox.LibraryDemoSandbox;
+  const api = h.sandbox.LibraryDataAccess;
+  const count = api.listBooks({}).items.length;
+  const bookId = box.mutate('book', { title: '演练 <新书>', author: '演示作者', isbn: 'DEMO-NEW', categoryId: 2 });
+  assert.strictEqual(api.getBookDetail(bookId).copies.length, 0);
+  assert.throws(() => box.mutate('book', { title: '重复', author: 'A', isbn: 'DEMO-NEW', categoryId: 2 }));
+  assert.throws(() => box.mutate('reader', { name: 'A', phone: '123', email: '' }));
+  const readerId = box.mutate('reader', { name: '演示读者', phone: '13900009999', email: '' });
+  const copyId = box.mutate('copy', { bookId, location: '演示架' });
+  const preview = api.previewBorrow(readerId, copyId);
+  assert(preview.ok);
+  const loanId = box.commit(preview);
+  assert.throws(() => box.commit(preview), /重新预览/);
+  assert(!api.previewBorrow(readerId, copyId).ok);
+  assert.strictEqual(api.getBookDetail(bookId).availability.available, 0);
+  assert.strictEqual(box.history('reader', readerId).length, 1);
+  box.commit(api.previewReturn(loanId));
+  assert.strictEqual(api.getBookDetail(bookId).availability.available, 1);
+  assert(api.getReaderDetail(readerId).allLoans.some(l => l.id === loanId && l.returnedOn));
+  box.commit(api.previewRenew(1001));
+  assert.strictEqual(api.getReaderLoans(101).allLoans.find(l => l.id === 1001).renewalCount, 1);
+  assert(!api.previewRenew(1001).ok, 'Just renewed: outside next 15-day window');
+  box.commit(api.previewSettleFines(105));
+  assert.strictEqual(api.getReaderFees(105).totalUnpaidCents, 0);
+  assert.strictEqual(api.getReaderFees(105).payments.slice(-1)[0].totalCents, 170);
+  assert(!api.getReaderDetail(105).eligibility.canBorrow, 'Paid but overdue books remain');
+  assert(!api.previewSettleFines(105).ok, 'No zero payments');
+  const snapshot = box.snapshot();
+  assert.strictEqual(snapshot.environment, 'browser-demo-only');
+  const saved = h.sandbox.localStorage;
+  const reloaded = runAppHarness({ protocol: 'https:', hostname: 'user.github.io', search: '', sharedStorage: saved });
+  assert(reloaded.sandbox.LibraryDataAccess.getBookDetail(bookId));
+  assert.strictEqual(reloaded.sandbox.LibraryDataAccess.getReaderLoans(101).allLoans.find(l => l.id === 1001).renewalCount, 1);
+  const beforeReal = saved.getItem('library_demo_sandbox_v1');
+  runAppHarness({ protocol: 'http:', hostname: 'localhost', search: '', includeHttpAdapter: false, sharedStorage: saved });
+  assert.strictEqual(saved.getItem('library_demo_sandbox_v1'), beforeReal, 'Real mode never changes demo storage');
+  box.reset();
+  assert.strictEqual(api.listBooks({}).items.length, count);
+  assert.strictEqual(api.getBookDetail(bookId), null);
+  const blockedStorage = { getItem() { throw Error('disabled'); }, setItem() { throw Error('quota'); }, removeItem() {} };
+  const ephemeral = runAppHarness({ protocol: 'file:', search: '', sharedStorage: blockedStorage });
+  ephemeral.sandbox.LibraryDemoSandbox.mutate('book', { title: '临时书籍', author: '作者', isbn: 'TEMP', categoryId: 1 });
+  assert(!ephemeral.sandbox.LibraryDemoSandbox.getStatus().persisted);
+  assert(ephemeral.sandbox.LibraryDemoSandbox.getStatus().notice.includes('仅保留在当前页面'));
+  saved.setItem('library_demo_sandbox_v1', '{ broken json');
+  const broken = runAppHarness({ protocol: 'file:', search: '', sharedStorage: saved });
+  assert.strictEqual(broken.sandbox.LibraryDataAccess.listBooks({}).items.length, count);
+  const invalidStructure = JSON.parse(JSON.stringify(snapshot));
+  invalidStructure.data.payments[0].allocations = { broken: true };
+  saved.setItem('library_demo_sandbox_v1', JSON.stringify(invalidStructure));
+  const badStructure = runAppHarness({ protocol: 'file:', search: '', sharedStorage: saved });
+  assert.strictEqual(badStructure.sandbox.LibraryDataAccess.listBooks({}).items.length, count);
+  assert(badStructure.sandbox.LibraryDemoSandbox.getStatus().notice.includes('已损坏'));
+
+  // Cover customization tests: preset/image/XSS guard + demo persistence + reset + UI modal flow
+  const coverMod = h.sandbox.LibraryBookCovers;
+  assert(Array.isArray(coverMod.PRESETS) && coverMod.PRESETS.length >= 12);
+  const presetSvg = coverMod.render({ id: 1, title: '测试书', author: '作者', isbn: '123', customCover: { mode: 'preset', presetId: 'emerald' } }, 'lg');
+  assert(presetSvg.includes('#1f4d3b') && presetSvg.includes('COLLECTION'));
+  const tinyPngDataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const imgTag = coverMod.render({ id: 1, title: '图片书', author: '作者', customCover: { mode: 'image', dataUrl: tinyPngDataUrl } }, 'sm');
+  assert(imgTag.includes('<img') && imgTag.includes('book-cover-img') && imgTag.includes(tinyPngDataUrl));
+  const apiImgTag = coverMod.render({ id: 1, title: '服务图', customCover: { mode: 'image', url: '/api/books/1/cover?v=abc123' } }, 'lg');
+  assert(apiImgTag.includes('/api/books/1/cover?v=abc123'));
+  for (const evilSrc of ['javascript:alert(1)', 'https://evil.example/a.png', 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=']) {
+    const blockedCover = coverMod.render({ id: 1, title: '危险图', customCover: { mode: 'image', dataUrl: evilSrc, url: evilSrc } }, 'sm');
+    assert(!blockedCover.includes('<img') && blockedCover.includes('<svg'), 'Must reject unsafe image URL: ' + evilSrc);
+  }
+  const demoUi = runAppHarness({ protocol: 'https:', hostname: 'user.github.io', search: '' });
+  demoUi.clickTarget('edit-cover-btn', { 'data-open-edit-cover': '1' });
+  assert.strictEqual(demoUi.getElement('write-modal-backdrop').hidden, false);
+  demoUi.clickTarget('preset-emerald-btn', { 'data-cover-preset': 'emerald' });
+  demoUi.clickTarget('cover-save-btn');
+  assert.strictEqual(demoUi.getElement('write-modal-backdrop').hidden, true);
+  assert.strictEqual(demoUi.sandbox.LibraryDataAccess.getBookDetail(1).customCover.presetId, 'emerald');
+  const reloadedCover = runAppHarness({ protocol: 'https:', hostname: 'user.github.io', search: '', sharedStorage: demoUi.sandbox.localStorage });
+  assert.strictEqual(reloadedCover.sandbox.LibraryDataAccess.getBookDetail(1).customCover.presetId, 'emerald');
+  reloadedCover.sandbox.LibraryDemoSandbox.mutate('cover', { bookId: 1, customCover: { mode: 'image', dataUrl: tinyPngDataUrl } });
+  assert.strictEqual(reloadedCover.sandbox.LibraryDataAccess.getBookDetail(1).customCover.mode, 'image');
+  assert.throws(() => reloadedCover.sandbox.LibraryDemoSandbox.mutate('cover', { bookId: 1, customCover: { mode: 'image', dataUrl: 'data:image/svg+xml;base64,PHN2Zz4=' } }));
+  reloadedCover.sandbox.LibraryDemoSandbox.reset();
+  assert.strictEqual(reloadedCover.sandbox.LibraryDataAccess.getBookDetail(1).customCover, null);
+
+  let postedCoverBody = '';
+  const realCoverUi = runAppHarness({
+    protocol: 'http:',
+    hostname: '127.0.0.1',
+    search: '',
+    includeHttpAdapter: true,
+    fetchImpl: async (url, opts) => {
+      if (url === '/api/health') return makeOkJsonResponse({ ok: true, mode: 'local-workbench', generation: 'g1-1', localDate: '2026-12-02' });
+      if (url === '/api/categories') return makeOkJsonResponse({ ok: true, catalog: { scopeCategoryId: 0, scopeName: '全部', bookCount: 1, copyCount: 1, borrowedCount: 0, availableCount: 1 }, categories: [] });
+      if (url === '/api/books/covers') return makeOkJsonResponse({ ok: true, covers: {} });
+      if (url.startsWith('/api/books?')) return makeOkJsonResponse({ ok: true, scopeCategoryId: 0, scopeName: '全部', keyword: '', scopeSummary: { bookCount: 1, copyCount: 1, borrowedCount: 0, availableCount: 1 }, matchedCount: 1, items: [{ id: 1, categoryId: 1, categoryLabel: '', title: 'CoverBook', author: 'Author', isbn: 'ISBN-1', availability: { total: 1, borrowed: 0, available: 1 }, stockState: 'Available' }] });
+      if (url === '/api/books/1/cover' && opts && opts.method === 'POST') {
+        postedCoverBody = opts.body;
+        return makeOkJsonResponse({ ok: true, bookId: 1, cover: { mode: 'preset', presetId: 'indigo' } });
+      }
+      throw new Error('Unexpected fetch in realCoverUi: ' + url);
+    }
+  });
+  await flushMicrotasks();
+  realCoverUi.clickTarget('edit-cover-btn', { 'data-open-edit-cover': '1' });
+  realCoverUi.clickTarget('preset-indigo-btn', { 'data-cover-preset': 'indigo' });
+  realCoverUi.clickTarget('cover-save-btn');
+  await flushMicrotasks();
+  assert(postedCoverBody.includes('mode=preset') && postedCoverBody.includes('presetId=indigo'));
+  assert(realCoverUi.getElement('content-pane').innerHTML.includes('ATLAS'));
+
+  console.log('PASS phase13: login/session/lock, host isolation, safe covers, custom cover modal, sandbox CRUD/circulation/fees/history/persistence/reset');
+}
+
 async function main() {
+  await testPhase13LoginCoversAndSandbox();
   testDemoDataAccessRegression();
   await testHttpAdapterUnit();
   await testHttpCirculationAdapterUnit();

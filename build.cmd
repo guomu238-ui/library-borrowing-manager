@@ -16,5 +16,11 @@ cmake -S "%~dp0." -B "%~dp0build" -G Ninja -DCMAKE_MAKE_PROGRAM="E:\Dev\mingw64\
 if errorlevel 1 exit /b 1
 
 echo === build ===
+rem A previous ANSI /showIncludes cache can contain invalid UTF-8 paths.
+rem This script already clean-builds every time; discard only Ninja's header cache.
+if exist "%~dp0build\.ninja_deps" (
+    del /q "%~dp0build\.ninja_deps"
+    if errorlevel 1 exit /b 1
+)
 cmake --build "%~dp0build" --clean-first
 exit /b %errorlevel%

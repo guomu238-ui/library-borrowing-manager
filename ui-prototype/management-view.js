@@ -308,6 +308,9 @@
         dom.writeModalTitle.textContent = '修改书籍 #' + m.bookId + ' 资料';
         dom.writeModalBody.innerHTML =
           buildModalErrorBox(m.topError) +
+          '<div style="display:flex;justify-content:flex-end;margin-bottom:10px;">' +
+            '<button type="button" class="btn btn-ghost btn-sm" data-open-edit-cover="' + esc(m.bookId) + '">修改本书封面 / 图片 →</button>' +
+          '</div>' +
           '<form id="mgmt-write-modal-form" class="modal-form">' +
             '<div class="field-row">' +
               '<label class="field-label" for="mgmt-book-title">书名（必填）</label>' +

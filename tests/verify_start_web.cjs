@@ -79,6 +79,11 @@ function copyUiDir(destDir, markerHtmlComment) {
   const files = [
     'index.html',
     'styles.css',
+    'login-view.js',
+    'book-covers.js',
+    'demo-sandbox.js',
+    'assets/library-login-hero.svg',
+    'assets/empty-shelf.svg',
     'mock-data.js',
     'data-access.js',
     'http-data-access.js',

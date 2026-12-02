@@ -1,0 +1,42 @@
+name: Deploy static library demo
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ui-prototype/**'
+      - 'scripts/check_pages_publish.cjs'
+      - '.github/workflows/deploy-pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    # 只为公开仓库发布。仓库可见性与 Pages 开关由用户自行决定。
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Verify static publication boundary
+        run: node scripts/check_pages_publish.cjs
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: ui-prototype
+      - uses: actions/deploy-pages@v4
+        id: deployment
